@@ -3,4 +3,5 @@
     <color name="ember_secondary">#1E2D2F</color>
     <color name="ember_tertiary">#F2D0A4</color>
     <color name="ember_background">#F7F4F0</color>
+    <color name="ic_launcher_background">#FEF7E8</color>
 </resources>
