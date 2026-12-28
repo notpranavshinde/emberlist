@@ -458,7 +458,7 @@ private fun SearchTaskRowSelectable(
         Column(modifier = Modifier.weight(1f).padding(start = if (selectionMode) 8.dp else 0.dp)) {
             TaskRow(
                 item = item,
-                onToggle = { _: com.notpr.emberlist.data.model.TaskEntity -> },
+                onToggle = null,
                 onReschedule = if (selectionMode) null else onReschedule,
                 onDelete = if (selectionMode) null else onDelete,
                 onClick = null,

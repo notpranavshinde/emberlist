@@ -222,7 +222,7 @@ fun UpcomingScreen(padding: PaddingValues, navController: NavHostController) {
                         onToggleExpand = {
                             expanded[item.item.task.id] = !(expanded[item.item.task.id] ?: false)
                         },
-                        onToggle = if (selectionMode) ({ _: com.notpr.emberlist.data.model.TaskEntity -> }) else viewModel::toggleComplete,
+                        onToggle = if (selectionMode) null else viewModel::toggleComplete,
                         onReschedule = if (selectionMode) null else ({ task -> rescheduleTarget = task }),
                         onDelete = if (selectionMode) null else viewModel::deleteTask,
                         onClick = null,

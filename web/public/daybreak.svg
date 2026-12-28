@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 132" fill="none">
+  <defs>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffac66"/>
+      <stop offset="1" stop-color="#ff7851"/>
+    </linearGradient>
+    <linearGradient id="haze">
+      <stop stop-color="white"/>
+      <stop offset=".32" stop-color="white" stop-opacity="0"/>
+      <stop offset=".85" stop-color="white" stop-opacity="0"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+  </defs>
+  <circle cx="272" cy="76" r="42" fill="url(#sun)"/>
+  <path d="M115 91q26-13 52-11l43-10q13-3 27 2l43 18 26-3 60-19 74 15v49H0Z" fill="#f8dfc4"/>
+  <path d="M0 103q45-23 87-10l102 21q37 6 79-13l78-27q43-16 94 5v53H0Z" fill="#ebad88"/>
+  <path d="M0 112q58 1 98-12 76-28 153 4l82 28H0" fill="#ca795b"/>
+  <path d="M189 132q37-3 95-20l65-16q37-7 91-10v46Z" fill="#8a9e8f"/>
+  <path d="M286 132q67-36 154-17v17Z" fill="#496d65"/>
+  <g stroke="#655950" stroke-width="1.8" stroke-linecap="round">
+    <path d="M161 52q6-1 10 4 1-6 8-8m10-13q7 0 11 6 2-7 10-9m-16 30q3 0 6 3 1-4 6-5"/>
+  </g>
+  <path d="M0 0h440v132H0z" fill="url(#haze)"/>
+</svg>

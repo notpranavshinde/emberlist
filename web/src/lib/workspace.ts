@@ -1,9 +1,7 @@
 import {
     addDays,
     endOfDay,
-    isWithinInterval,
     startOfDay,
-    startOfTomorrow,
 } from 'date-fns';
 import type {
     Priority,
@@ -94,6 +92,21 @@ export function getActiveProjects(payload: SyncPayload, includeArchived: boolean
         .sort((left, right) => left.order - right.order || left.name.localeCompare(right.name));
 }
 
+// Project lists include subtasks. The Inbox badge counts only top-level tasks.
+export function getNavigationCounts(tasks: readonly Task[]) {
+    const projects = new Map<string, number>();
+    let inbox = 0;
+    for (const task of tasks) {
+        if (task.deletedAt || task.status !== 'OPEN') continue;
+        if (task.projectId !== null) {
+            projects.set(task.projectId, (projects.get(task.projectId) ?? 0) + 1);
+        } else if (task.parentTaskId === null) {
+            inbox++;
+        }
+    }
+    return { inbox, projects };
+}
+
 export function getInboxTasks(payload: SyncPayload): Task[] {
     return getOpenTasks(payload)
         .filter(task => task.projectId === null && task.parentTaskId === null)
@@ -142,14 +155,13 @@ export function getSubtasks(payload: SyncPayload, parentTaskId: string): Task[] 
         .sort(compareTasks);
 }
 
+export function isEditableTimeReminder(reminder: Reminder): boolean {
+    return !reminder.deletedAt && reminder.enabled && reminder.type === 'TIME';
+}
+
 export function getTaskReminderDrafts(payload: SyncPayload, taskId: string): TaskReminderDraft[] {
     return payload.reminders
-        .filter(reminder =>
-            reminder.taskId === taskId &&
-            !reminder.deletedAt &&
-            reminder.enabled &&
-            reminder.type === 'TIME'
-        )
+        .filter(reminder => reminder.taskId === taskId && isEditableTimeReminder(reminder))
         .sort(compareReminders)
         .map(reminder =>
             reminder.timeAt !== null
@@ -179,8 +191,8 @@ export function getTodayViewData(
     return { overdue, today, completedToday };
 }
 
-export function getUpcomingGroups(payload: SyncPayload): Array<{ dateKey: string; tasks: Task[] }> {
-    const tomorrowStart = startOfTomorrow().getTime();
+export function getUpcomingGroups(payload: SyncPayload, todayStart = Date.now()): Array<{ dateKey: string; tasks: Task[] }> {
+    const tomorrowStart = addDays(startOfDay(todayStart), 1).getTime();
     const grouped = new Map<string, Task[]>();
 
     getOpenTasks(payload)
@@ -198,101 +210,58 @@ export function getUpcomingGroups(payload: SyncPayload): Array<{ dateKey: string
         .map(([dateKey, tasks]) => ({ dateKey, tasks }));
 }
 
-export function getUpcomingOpenTasks(payload: SyncPayload, todayStart: number): Task[] {
-    const tomorrowStart = addDays(startOfDay(todayStart), 1).getTime();
-    return getOpenTasks(payload)
-        .filter(task => task.dueAt !== null && (task.dueAt < todayStart || task.dueAt >= tomorrowStart))
-        .sort(compareTasks);
+export function getUpcomingOpenTasks(overdue: Task[], groups: Array<{ tasks: Task[] }>): Task[] {
+    return [...overdue, ...groups.flatMap(group => group.tasks)];
 }
 
-export function getUpcomingCompletedTasks(payload: SyncPayload): Task[] {
-    const tomorrowStart = startOfTomorrow().getTime();
+export function getUpcomingCompletedTasks(payload: SyncPayload, todayStart = Date.now()): Task[] {
+    const tomorrowStart = addDays(startOfDay(todayStart), 1).getTime();
     return getCompletedTasks(payload)
         .filter(task => task.dueAt !== null && task.dueAt >= tomorrowStart)
         .sort(compareTasks);
 }
 
-export function searchTasks(payload: SyncPayload, query: string, filters: Set<SearchFilter>): Task[] {
-    const normalizedQuery = query.trim().toLowerCase();
-    const projects = new Map(payload.projects.map(project => [project.id, project]));
-    const sections = new Map(payload.sections.map(section => [section.id, section]));
+// Build once per workspace snapshot, then reuse the text and parent indexes as the query changes.
+export function createTaskSearch(payload: SyncPayload) {
+    const projects = new Map(payload.projects.map(project => [project.id, project.name]));
+    const sections = new Map(payload.sections.map(section => [section.id, section.name]));
     const reminderTaskIds = new Set(payload.reminders.filter(reminder => !reminder.deletedAt).map(reminder => reminder.taskId));
-    const openTasks = getOpenTasks(payload);
-    const matchedTasks = openTasks.filter(task => {
-        if (!normalizedQuery) return true;
-        const projectName = task.projectId ? projects.get(task.projectId)?.name ?? '' : 'inbox';
-        const sectionName = task.sectionId ? sections.get(task.sectionId)?.name ?? '' : '';
-        return [
-            task.title,
-            task.description,
-            projectName,
-            sectionName,
-        ].join(' ').toLowerCase().includes(normalizedQuery);
-    }).filter(task => matchesFilters(task, filters, reminderTaskIds));
-
-    if (!matchedTasks.length) {
-        return [];
-    }
-
-    const tasksById = new Map(openTasks.map(task => [task.id, task]));
-    const includedIds = new Set<string>();
-
-    matchedTasks.forEach(task => {
-        let current: Task | undefined = task;
-        while (current) {
-            if (includedIds.has(current.id)) break;
-            includedIds.add(current.id);
-            current = current.parentTaskId ? tasksById.get(current.parentTaskId) : undefined;
-        }
+    const openById = new Map<string, Task>();
+    const entries = payload.tasks.filter(task => !task.deletedAt).map(task => {
+        if (task.status === 'OPEN') openById.set(task.id, task);
+        const project = task.projectId ? projects.get(task.projectId) ?? '' : 'inbox';
+        const section = task.sectionId ? sections.get(task.sectionId) ?? '' : '';
+        const text = [task.title, task.description, project, section].join(' ').toLowerCase();
+        return { task, text };
     });
 
-    return openTasks
-        .filter(task => includedIds.has(task.id))
-        .sort(compareTaskOrder);
-}
+    return (query: string, filters: Set<SearchFilter>, now = Date.now()) => {
+        const needle = query.trim().toLowerCase();
+        const archivedOnly = filters.has('ARCHIVED');
+        const matches = createFilterPredicate(filters, reminderTaskIds, now);
+        const includedIds = new Set<string>();
+        const completed: Task[] = [];
+        const archived: Task[] = [];
 
-export function searchCompletedTasks(payload: SyncPayload, query: string, filters: Set<SearchFilter>): Task[] {
-    const normalizedQuery = query.trim().toLowerCase();
-    const projects = new Map(payload.projects.map(project => [project.id, project]));
-    const sections = new Map(payload.sections.map(section => [section.id, section]));
-    const reminderTaskIds = new Set(payload.reminders.filter(reminder => !reminder.deletedAt).map(reminder => reminder.taskId));
-
-    return getCompletedTasks(payload)
-        .filter(task => {
-            if (!normalizedQuery) return true;
-            const projectName = task.projectId ? projects.get(task.projectId)?.name ?? '' : 'inbox';
-            const sectionName = task.sectionId ? sections.get(task.sectionId)?.name ?? '' : '';
-            return [
-                task.title,
-                task.description,
-                projectName,
-                sectionName,
-            ].join(' ').toLowerCase().includes(normalizedQuery);
-        })
-        .filter(task => matchesFilters(task, filters, reminderTaskIds))
-        .sort(compareTasks);
-}
-
-export function searchArchivedTasks(payload: SyncPayload, query: string, filters: Set<SearchFilter>): Task[] {
-    const normalizedQuery = query.trim().toLowerCase();
-    const projects = new Map(payload.projects.map(project => [project.id, project]));
-    const sections = new Map(payload.sections.map(section => [section.id, section]));
-    const reminderTaskIds = new Set(payload.reminders.filter(reminder => !reminder.deletedAt).map(reminder => reminder.taskId));
-
-    return getArchivedTasks(payload)
-        .filter(task => {
-            if (!normalizedQuery) return true;
-            const projectName = task.projectId ? projects.get(task.projectId)?.name ?? '' : 'inbox';
-            const sectionName = task.sectionId ? sections.get(task.sectionId)?.name ?? '' : '';
-            return [
-                task.title,
-                task.description,
-                projectName,
-                sectionName,
-            ].join(' ').toLowerCase().includes(normalizedQuery);
-        })
-        .filter(task => matchesFilters(task, filters, reminderTaskIds))
-        .sort(compareTasks);
+        for (const { task, text } of entries) {
+            if ((task.status === 'ARCHIVED') !== archivedOnly) continue;
+            if ((needle && !text.includes(needle)) || !matches(task)) continue;
+            if (task.status === 'ARCHIVED') archived.push(task);
+            else if (task.status === 'COMPLETED') completed.push(task);
+            else {
+                // Keep each matching subtask attached to its open ancestors, even if only the child matched.
+                let current: Task | undefined = task;
+                while (current && !includedIds.has(current.id)) {
+                    includedIds.add(current.id);
+                    current = current.parentTaskId ? openById.get(current.parentTaskId) : undefined;
+                }
+            }
+        }
+        const open = includedIds.size
+            ? Array.from(openById.values()).filter(task => includedIds.has(task.id)).sort(compareTaskOrder)
+            : [];
+        return { open, completed: completed.sort(compareTasks), archived: archived.sort(compareTasks) };
+    };
 }
 
 export function flattenTasksWithSubtasks(tasks: Task[]): FlattenedTask[] {
@@ -983,10 +952,6 @@ function getCompletedTasks(payload: SyncPayload): Task[] {
     return payload.tasks.filter(task => !task.deletedAt && task.status === 'COMPLETED');
 }
 
-function getArchivedTasks(payload: SyncPayload): Task[] {
-    return payload.tasks.filter(task => !task.deletedAt && task.status === 'ARCHIVED');
-}
-
 function compareTasks(left: Task, right: Task): number {
     const leftDue = left.dueAt ?? Number.MAX_SAFE_INTEGER;
     const rightDue = right.dueAt ?? Number.MAX_SAFE_INTEGER;
@@ -1475,24 +1440,22 @@ function compareReminders(left: Reminder, right: Reminder): number {
     return left.createdAt - right.createdAt;
 }
 
-function matchesFilters(task: Task, filters: Set<SearchFilter>, reminderTaskIds: Set<string>): boolean {
-    if (!filters.size || filters.has('ALL')) {
-        return true;
-    }
+function createFilterPredicate(filters: Set<SearchFilter>, reminderTaskIds: Set<string>, now: number) {
+    if (!filters.size || filters.has('ALL')) return () => true;
 
-    const now = Date.now();
+    const active = Array.from(filters);
     const todayStart = startOfDay(now).getTime();
     const todayEnd = endOfDay(now).getTime();
     const weekInterval = resolveWeekInterval(now);
 
-    return Array.from(filters).every(filter => {
+    return (task: Task) => active.every(filter => {
         switch (filter) {
             case 'OVERDUE':
                 return task.dueAt !== null && task.dueAt < todayStart;
             case 'TODAY':
-                return task.dueAt !== null && isWithinInterval(task.dueAt, { start: todayStart, end: todayEnd });
+                return task.dueAt !== null && task.dueAt >= todayStart && task.dueAt <= todayEnd;
             case 'THIS_WEEK':
-                return task.dueAt !== null && isWithinInterval(task.dueAt, weekInterval);
+                return task.dueAt !== null && task.dueAt >= weekInterval.start && task.dueAt <= weekInterval.end;
             case 'HIGH_PRIORITY':
                 return HIGH_PRIORITIES.includes(task.priority);
             case 'INBOX':

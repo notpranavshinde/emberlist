@@ -26,6 +26,13 @@ class DragToSubtaskState {
         tasksById[task.id] = task
     }
 
+    fun unregisterTask(taskId: String) {
+        tasksById.remove(taskId)
+        boundsById.remove(taskId)
+        if (draggingTaskId == taskId) reset()
+        if (hoverTargetId == taskId) hoverTargetId = null
+    }
+
     fun updateBounds(taskId: String, rect: Rect) {
         boundsById[taskId] = rect
     }

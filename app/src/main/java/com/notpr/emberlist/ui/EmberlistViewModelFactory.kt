@@ -10,6 +10,7 @@ import com.notpr.emberlist.ui.screens.SearchViewModel
 import com.notpr.emberlist.ui.screens.SettingsViewModel
 import com.notpr.emberlist.ui.screens.TaskDetailViewModel
 import com.notpr.emberlist.ui.screens.TodayViewModel
+import com.notpr.emberlist.ui.screens.observeTodayWindow
 import com.notpr.emberlist.ui.screens.UpcomingViewModel
 import com.notpr.emberlist.ui.screens.ActivityViewModel
 import com.notpr.emberlist.ui.screens.OnboardingViewModel
@@ -22,7 +23,12 @@ class EmberlistViewModelFactory(private val container: AppContainer) : ViewModel
             modelClass.isAssignableFrom(InboxViewModel::class.java) ->
                 InboxViewModel(container.repository, container.undoController, container.reminderScheduler)
             modelClass.isAssignableFrom(TodayViewModel::class.java) ->
-                TodayViewModel(container.repository, container.undoController, container.reminderScheduler)
+                TodayViewModel(
+                    container.repository,
+                    container.undoController,
+                    container.reminderScheduler,
+                    observeTodayWindow(container.appContext)
+                )
             modelClass.isAssignableFrom(UpcomingViewModel::class.java) ->
                 UpcomingViewModel(container.repository, container.undoController, container.reminderScheduler)
             modelClass.isAssignableFrom(BrowseViewModel::class.java) -> BrowseViewModel(container.repository)

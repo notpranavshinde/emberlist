@@ -78,7 +78,7 @@ fun ProjectScreen(padding: PaddingValues, projectId: String, navController: andr
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var completedExpanded by remember { mutableStateOf(false) }
     val projectById = project?.let { mapOf(it.id to it) }.orEmpty()
-    val sectionById = sections.associateBy { it.id }
+    val sectionById = remember(sections) { sections.associateBy { it.id } }
     var projectTitle by remember(projectId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(project?.name) {
@@ -180,16 +180,16 @@ fun ProjectScreen(padding: PaddingValues, projectId: String, navController: andr
         }
 
         if (viewPref == ViewPreference.LIST) {
-            val grouped = tasks.groupBy { it.sectionId }
-            val subtaskItems = subtasks.map { task ->
-                buildTaskListItem(
-                    task = task,
-                    projectById = projectById,
-                    sectionById = sectionById,
-                    isOverdue = task.dueAt?.let { it < startOfToday } ?: false
-                ).copy(
-                    sectionName = sectionById[task.sectionId]?.name ?: "No Section"
-                )
+            val grouped = remember(tasks) { tasks.groupBy { it.sectionId } }
+            val subtaskIndex = remember(subtasks, project, sectionById, startOfToday) {
+                SubtaskIndex(subtasks.map { task ->
+                    buildTaskListItem(
+                        task = task,
+                        projectById = projectById,
+                        sectionById = sectionById,
+                        isOverdue = task.dueAt?.let { it < startOfToday } ?: false
+                    ).copy(sectionName = sectionById[task.sectionId]?.name ?: "No Section")
+                })
             }
             LazyColumn {
                 sections.forEach { section ->
@@ -202,9 +202,8 @@ fun ProjectScreen(padding: PaddingValues, projectId: String, navController: andr
                             isOverdue = task.dueAt?.let { it < startOfToday } ?: false
                         )
                     }
-                    val flatItems = flattenTaskItemsWithSubtasks(
+                    val flatItems = subtaskIndex.flatten(
                         parents = parentItems,
-                        subtasks = subtaskItems,
                         expandedState = expanded,
                         defaultExpanded = true
                     )
@@ -255,9 +254,8 @@ fun ProjectScreen(padding: PaddingValues, projectId: String, navController: andr
                             isOverdue = task.dueAt?.let { it < startOfToday } ?: false
                         ).copy(sectionName = "No Section")
                     }
-                    val flatUnsectioned = flattenTaskItemsWithSubtasks(
+                    val flatUnsectioned = subtaskIndex.flatten(
                         parents = unsectionedItems,
-                        subtasks = subtaskItems,
                         expandedState = expanded,
                         defaultExpanded = true
                     )

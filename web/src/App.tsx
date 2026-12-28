@@ -1,10 +1,15 @@
 import {
+  createContext,
+  useContext,
+  lazy,
+  Suspense,
   useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
 import type {
@@ -18,6 +23,7 @@ import type {
 } from "react";
 import {
   Calendar,
+  Clock3,
   CalendarDays,
   Check,
   ChevronDown,
@@ -65,6 +71,8 @@ import {
   startOfWeek,
   subMonths,
 } from "date-fns";
+import { currentDayStart, subscribeToDay } from "./lib/localDay";
+import { SUPPORT_EMAIL } from "./lib/support";
 import { RecoveryScreen } from "./components/RecoveryScreen";
 import { TaskCalendarView } from "./components/TaskCalendarView";
 import { FirstRunWelcome } from "./components/FirstRunWelcome";
@@ -144,7 +152,16 @@ import {
   setGlobalWebDisplayPreferences,
   type WeekStartsOn,
 } from "./lib/webPreferences";
-import { resolveGoShortcut, shortcutSections } from "./lib/webShortcuts";
+import { TaskSelectionToolbar } from "./components/TaskSelectionToolbar";
+import { useTaskSelection, type TaskSelection } from "./hooks/useTaskSelection";
+import { buildTaskRowIndex, groupProjectTasks } from "./lib/taskRowIndex";
+import { getSelectableTodayTasks } from "./lib/taskSelection";
+import {
+  hasOpenOverlayDialog,
+  isTypingTarget,
+  resolveGoShortcut,
+  shortcutSections,
+} from "./lib/webShortcuts";
 import {
   getStoredItem,
   removeStoredItem,
@@ -167,6 +184,8 @@ import {
   getCompletedProjectTasks,
   getActiveProjects,
   getInboxTasks,
+  getNavigationCounts,
+  type TodayViewData,
   getProjectById,
   getProjectSections,
   getProjectTasks,
@@ -185,9 +204,7 @@ import {
   reorderTask,
   reparentTaskAsSubtask,
   rescheduleTasksToDate,
-  searchArchivedTasks,
-  searchTasks,
-  searchCompletedTasks,
+  createTaskSearch,
   setPriorityForTasks,
   type TaskReminderDraft,
   toggleTaskCompletion,
@@ -204,6 +221,8 @@ import type {
   SyncPayload,
   Task,
 } from "./types/sync";
+
+const PublicSite = lazy(() => import("./components/PublicSite"));
 
 const SEARCH_FILTERS: Array<{ label: string; value: SearchFilter }> = [
   { label: "All", value: "ALL" },
@@ -2000,6 +2019,12 @@ type AppFrameProps = WorkspaceShellProps & {
   onConnectCloudDialog: () => void;
 };
 
+const TodayStartContext = createContext(0);
+
+const TaskRowIndexContext = createContext(
+  buildTaskRowIndex({ projects: [], sections: [], reminders: [] }),
+);
+
 function AppFrame({
   isCloudConnectDialogOpen,
   onCloseCloudConnectDialog,
@@ -2008,9 +2033,19 @@ function AppFrame({
 }: AppFrameProps) {
   const location = useLocation();
   const isPublicRoute = isPublicMarketingPath(location.pathname);
+  const todayStartMs = useSyncExternalStore(subscribeToDay, currentDayStart);
+  const { projects, sections, reminders } = workspaceShellProps.payload;
+  const rowIndex = useMemo(
+    () => buildTaskRowIndex({ projects, sections, reminders }),
+    [projects, sections, reminders],
+  );
   return (
     <>
-      <WorkspaceShell {...workspaceShellProps} />
+      <TaskRowIndexContext.Provider value={rowIndex}>
+        <TodayStartContext.Provider value={todayStartMs}>
+          <WorkspaceShell {...workspaceShellProps} />
+        </TodayStartContext.Provider>
+      </TaskRowIndexContext.Provider>
 
       {!isPublicRoute && isCloudConnectDialogOpen ? (
         <CloudConnectDialog
@@ -2177,7 +2212,7 @@ function WorkspaceShell({
       route: analyticsRouteName(location.pathname),
     });
   }, [location.pathname]);
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const previousPathRef = useRef(location.key);
   const goSequenceTimeoutRef = useRef<number | null>(null);
   const pendingGoPrefixRef = useRef(false);
@@ -2207,9 +2242,11 @@ function WorkspaceShell({
       getTodayViewData(payload, todayStartMs, endOfDay(todayStartMs).getTime()),
     [payload, todayStartMs],
   );
+  const isTodayPage = location.pathname === "/today" || location.pathname === "/today/";
   const isPublicPage = isPublicMarketingPath(location.pathname);
   const title = getRouteTitle(location.pathname, payload);
-  const projects = getActiveProjects(payload);
+  const projects = useMemo(() => getActiveProjects(payload), [payload]);
+  const counts = useMemo(() => getNavigationCounts(payload.tasks), [payload.tasks]);
   const favoriteProjects = projects.filter((project) => project.favorite);
   const regularProjects = projects.filter((project) => !project.favorite);
   const cloudStatus = getCloudStatus({
@@ -2535,20 +2572,15 @@ function WorkspaceShell({
   ]);
 
   if (isPublicPage) {
-    if (location.pathname === "/plugin") {
-      return <CodexPluginPage />;
-    }
-    if (location.pathname === "/privacy") {
-      return <PrivacyPolicyPage />;
-    }
-    if (location.pathname === "/terms") {
-      return <TermsOfServicePage />;
-    }
-    return <MarketingHomePage />;
+    return (
+      <Suspense fallback={<LoadingScreen label="Loading Emberlist" />}>
+        <PublicSite />
+      </Suspense>
+    );
   }
 
   return (
-    <div className="min-h-screen bg-[var(--app-shell-bg)] text-[#202020] lg:h-screen lg:overflow-hidden">
+    <div className="workspace min-h-screen bg-[var(--app-shell-bg)] text-[#202020] lg:h-screen lg:overflow-hidden">
       <div className="flex min-h-screen flex-col lg:h-screen lg:flex-row">
         <aside
           className={`hidden h-screen shrink-0 overscroll-contain border-r border-[var(--app-shell-border)] bg-[var(--app-shell-bg-sidebar)] py-3 transition-[width,padding] duration-200 lg:flex lg:flex-col lg:overflow-y-auto ${isSidebarCollapsed ? "w-16 px-2" : "w-[clamp(16rem,19vw,19rem)] px-3"}`}
@@ -2557,14 +2589,10 @@ function WorkspaceShell({
             className={`flex items-center rounded-[16px] py-2 ${isSidebarCollapsed ? "justify-center px-0" : "justify-between px-2"}`}
           >
             {!isSidebarCollapsed ? (
-              <div className="flex items-center gap-3">
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[#4ea0d8] text-sm font-semibold text-white">
-                  {workspaceIdentity.initial}
-                </div>
-                <div className="flex items-center gap-1 text-sm font-semibold text-[#2b2b2b]">
-                  <span>{workspaceIdentity.label}</span>
-                </div>
-              </div>
+              <NavLink to="/today" className="flex items-center gap-2 text-xl font-bold tracking-tight">
+                <img src="/logo.svg" alt="" className="size-8 rounded-lg" />
+                Emberlist
+              </NavLink>
             ) : null}
             <button
               type="button"
@@ -2585,11 +2613,17 @@ function WorkspaceShell({
 
           <button
             onClick={() => onOpenQuickAdd()}
-            className={`mt-3 flex rounded-[10px] text-sm font-semibold text-[#dc4c3e] transition hover:bg-[#fff1ed] ${isSidebarCollapsed ? "h-10 items-center justify-center px-0 py-0" : "items-center gap-2 px-3 py-2"}`}
+            className={`mt-4 flex h-11 items-center gap-2 rounded-xl bg-[#c8432c] text-sm font-semibold text-white shadow-sm transition hover:bg-[#ad3622] ${isSidebarCollapsed ? "justify-center" : "px-3"}`}
             title="Add task (Q)"
+            aria-label="Add task"
           >
-            <Plus size={16} />
-            <span className={isSidebarCollapsed ? "hidden" : ""}>Add task</span>
+            <Plus size={19} />
+            {!isSidebarCollapsed && (
+              <>
+                Add task
+                <kbd className="ml-auto rounded border border-white/40 px-1.5 text-xs">Q</kbd>
+              </>
+            )}
           </button>
 
           <nav className="mt-3 space-y-0.5">
@@ -2603,7 +2637,7 @@ function WorkspaceShell({
               to="/inbox"
               icon={ListTodo}
               label="Inbox"
-              count={getInboxTasks(payload).length}
+              count={counts.inbox}
               collapsed={isSidebarCollapsed}
             />
             <RailLink
@@ -2639,7 +2673,7 @@ function WorkspaceShell({
                     to={`/project/${project.id}`}
                     icon={Folder}
                     label={project.name}
-                    count={getProjectTasks(payload, project.id).length}
+                    count={counts.projects.get(project.id) ?? 0}
                     compact
                     tint={project.color}
                   />
@@ -2688,7 +2722,7 @@ function WorkspaceShell({
                   to={`/project/${project.id}`}
                   icon={Folder}
                   label={project.name}
-                  count={getProjectTasks(payload, project.id).length}
+                  count={counts.projects.get(project.id) ?? 0}
                   compact
                   tint={project.color}
                 />
@@ -2696,23 +2730,27 @@ function WorkspaceShell({
             </div>
           ) : null}
 
+          <div className="flex-1" />
           {cloudConfigured ? (
           <div
             data-onboarding-target="sidebar-cloud-sync"
-            className={`mt-4 rounded-[18px] border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-3 ${isSidebarCollapsed ? "hidden" : ""}`}
+            className={`mt-6 border-t border-[var(--app-shell-border)] px-2 pt-4 ${isSidebarCollapsed ? "hidden" : ""}`}
           >
             <div className="flex items-center justify-between gap-3">
-              <p className="text-sm font-semibold text-[#2b2b2b]">Cloud sync</p>
+              <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
+                <span className="grid size-7 shrink-0 place-items-center rounded-full bg-[#f5ddc8] text-[#853c24]">{workspaceIdentity.initial}</span>
+                <span className="truncate">{workspaceIdentity.label}</span>
+              </span>
               <StatusPill label={cloudStatus.label} tone={cloudStatus.tone} />
             </div>
-            <p className="mt-2 text-xs leading-5 text-[#7a746d]">
+            <p className="mt-2 text-xs leading-5 text-[#6f655d] [overflow-wrap:anywhere]">
               {cloudSession?.email ??
                 "Connect Google Drive to keep this workspace synced across browsers and devices."}
             </p>
             <button
               onClick={onCloudSync}
               disabled={isSyncing || !cloudConfigured}
-              className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#dc4c3e] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#c84335] disabled:cursor-not-allowed disabled:opacity-70"
+              className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--app-shell-border)] bg-white px-3 py-2 text-sm font-semibold transition hover:bg-[var(--app-surface-soft)] disabled:opacity-70"
             >
               {isSyncing ? (
                 <RefreshCw size={16} className="animate-spin" />
@@ -2730,7 +2768,7 @@ function WorkspaceShell({
             {cloudSession ? (
               <button
                 onClick={onDisconnectCloud}
-                className="mt-2 w-full rounded-lg border border-[var(--app-shell-border)] bg-[var(--app-shell-bg-card)] px-4 py-2.5 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface)]"
+                className="mt-1 w-full rounded-lg px-4 py-1.5 text-xs text-[#695e57] transition hover:bg-[var(--app-surface)]"
               >
                 Sign out
               </button>
@@ -2739,7 +2777,7 @@ function WorkspaceShell({
           ) : null}
 
           <div
-            className={`mt-3 flex items-center justify-center gap-3 px-2 pb-1 text-[11px] text-[#b3aaa2] ${isSidebarCollapsed ? "hidden" : ""}`}
+            className={`mt-3 flex items-center justify-center gap-3 px-2 pb-1 text-xs text-[#736862] ${isSidebarCollapsed ? "hidden" : ""}`}
           >
             <NavLink to="/privacy" className="transition hover:text-[#7d6d62]">
               Privacy
@@ -2752,30 +2790,40 @@ function WorkspaceShell({
         </aside>
 
         <div className="flex min-h-screen min-w-0 flex-1 flex-col lg:h-screen lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain">
-          <header className="sticky top-0 z-20 border-b border-[var(--app-shell-border)] bg-[color-mix(in_srgb,var(--app-shell-bg)_95%,transparent)] px-4 py-3 backdrop-blur sm:px-6 lg:px-8 lg:py-4 2xl:px-12">
-            <div className="mx-auto flex w-full max-w-[1600px] items-center justify-between gap-3">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.28em] text-[#9d6b54] lg:hidden">
-                  Emberlist
-                </p>
-                <h2 className="text-xl font-semibold text-[#202020] sm:text-2xl">
+          <header className="sticky top-0 z-20 border-b border-[var(--app-shell-border)] bg-white px-4 sm:px-6 lg:px-8 2xl:px-12">
+            <div className={`mx-auto flex w-full items-center justify-between gap-3 ${isTodayPage ? "today-heading max-w-[850px]" : "max-w-[1600px] py-4"}`}>
+              <div className="min-w-0">
+                {isTodayPage ? (
+                  <p className="text-sm font-medium text-[#74655d]">{format(todayStartMs, "EEEE, MMMM d")}</p>
+                ) : null}
+                <h1 className="truncate text-2xl font-bold tracking-tight text-[#292522] sm:text-3xl">
                   {title}
-                </h2>
+                </h1>
+                {isTodayPage ? (
+                  <p className="mt-1 text-sm text-[#625a54]" aria-live="polite">
+                    {todayViewData.today.length + todayViewData.overdue.length} open
+                    {todayViewData.overdue.length > 0 && (
+                      <span className="font-medium text-[#b13829]"> · {todayViewData.overdue.length} overdue</span>
+                    )}
+                  </p>
+                ) : null}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
+                  aria-label="Projects"
                   onClick={() => setIsProjectSwitcherOpen(true)}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-2 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface-soft)] lg:hidden"
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-2 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface-soft)] lg:hidden"
                 >
                   <Folder size={16} />
-                  <span>Projects</span>
+                  <span className="hidden sm:inline">Projects</span>
                 </button>
                 {cloudConfigured ? (
                 <button
+                  aria-label={isSyncing ? "Syncing" : "Sync"}
                   onClick={onCloudSync}
                   disabled={isSyncing}
-                  className={`inline-flex items-center gap-2 rounded-lg border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-2 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface-soft)] disabled:cursor-not-allowed disabled:opacity-70 md:px-4 ${
+                  className={`inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-2 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface-soft)] disabled:cursor-not-allowed disabled:opacity-70 md:px-4 ${
                     isSidebarCollapsed ? "lg:flex" : "lg:hidden"
                   }`}
                 >
@@ -2784,14 +2832,15 @@ function WorkspaceShell({
                   ) : (
                     <Cloud size={16} />
                   )}
-                  <span>{isSyncing ? "Syncing..." : "Sync"}</span>
+                  <span className="hidden sm:inline">{isSyncing ? "Syncing..." : "Sync"}</span>
                 </button>
                 ) : null}
               </div>
             </div>
             {banner ? (
               <div
-                className={`mx-auto mt-4 flex w-full max-w-[1600px] items-start justify-between gap-3 rounded-lg px-4 py-3 text-sm ${bannerClasses(banner.tone)}`}
+                role="status"
+                className={`mx-auto mb-3 flex w-full max-w-[850px] items-start justify-between gap-3 rounded-lg px-4 py-3 text-sm ${bannerClasses(banner.tone)}`}
               >
                 <p>{banner.message}</p>
                 <div className="flex items-center gap-2">
@@ -2830,13 +2879,15 @@ function WorkspaceShell({
           </header>
 
           <main className="flex-1 scroll-pb-32 px-3 pb-[calc(8.75rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 sm:pt-6 lg:px-8 lg:pb-10 2xl:px-12 2xl:pt-8">
-            <div className="mx-auto w-full max-w-[1600px]">
+            <div className={`mx-auto w-full ${isTodayPage ? "max-w-[850px]" : "max-w-[1600px]"}`}>
               <Routes>
                 <Route path="/" element={<Navigate to="/today" replace />} />
                 <Route
                   path="/today"
                   element={
                     <TodayPage
+                      todayStartMs={todayStartMs}
+                      data={todayViewData}
                       payload={payload}
                       onboardingState={onboardingState}
                       onOpenOnboardingTask={onOpenOnboardingTask}
@@ -2864,6 +2915,8 @@ function WorkspaceShell({
                   path="/upcoming"
                   element={
                     <UpcomingPage
+                      todayStartMs={todayStartMs}
+                      overdue={todayViewData.overdue}
                       payload={payload}
                       showSelectionButtons={showSelectionButtons}
                       onOpenQuickAdd={onOpenQuickAdd}
@@ -3069,6 +3122,7 @@ function WorkspaceShell({
           type="button"
           onClick={() => onOpenQuickAdd()}
           aria-label="Quick add"
+          data-quick-add-fab
           className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] right-4 z-30 flex h-14 w-14 items-center justify-center rounded-full bg-[#dc4c3e] text-white shadow-[0_12px_30px_rgba(220,76,62,0.28)] transition hover:bg-[#c84335] lg:hidden"
         >
           <Plus size={22} />
@@ -3121,7 +3175,8 @@ function WorkspaceShell({
 
       {isProjectSwitcherOpen ? (
         <ProjectSwitcherDialog
-          payload={payload}
+          projects={projects}
+          counts={counts}
           onClose={() => setIsProjectSwitcherOpen(false)}
           onOpenProject={(projectId) => navigate(`/project/${projectId}`)}
           onCreateProject={onCreateProject}
@@ -3237,612 +3292,6 @@ function WorkspaceShell({
   );
 }
 
-const LEGAL_LAST_UPDATED = "September 2, 2026";
-const SUPPORT_EMAIL = "support@emberlist.dev";
-const GITHUB_REPOSITORY_URL = "https://github.com/notpranavshinde/emberlist";
-const PLUGIN_MARKETPLACE_COMMAND =
-  "codex plugin marketplace add notpranavshinde/emberlist --ref main";
-const PLUGIN_INSTALL_COMMAND = "codex plugin add emberlist@emberlist";
-
-function PublicSiteLayout({
-  eyebrow,
-  title,
-  description,
-  children,
-}: {
-  eyebrow: string;
-  title: string;
-  description: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="min-h-screen bg-[var(--app-shell-bg)] text-[#221E1C]">
-      <header className="border-b border-[var(--app-shell-border)] bg-[color-mix(in_srgb,var(--app-shell-bg)_86%,white)]">
-        <div className="mx-auto flex w-full max-w-[1240px] items-center justify-between gap-4 px-5 py-4 md:px-8">
-          <NavLink to="/" className="flex items-center gap-3">
-            <img
-              src="/logo.svg"
-              alt=""
-              className="h-11 w-11 rounded-2xl shadow-sm"
-              aria-hidden="true"
-            />
-            <div>
-              <p className="text-base font-semibold text-[#221E1C]">
-                Emberlist
-              </p>
-              <p className="text-xs text-[#7a746d]">
-                Tasks synchronized through Google Drive
-              </p>
-            </div>
-          </NavLink>
-          <div className="flex items-center gap-2">
-            <a
-              href={GITHUB_REPOSITORY_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] md:inline-flex"
-            >
-              GitHub
-            </a>
-            <NavLink
-              to="/plugin"
-              className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] sm:inline-flex"
-            >
-              Codex plugin
-            </NavLink>
-            <NavLink
-              to="/privacy"
-              className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] lg:inline-flex"
-            >
-              Privacy
-            </NavLink>
-            <NavLink
-              to="/terms"
-              className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] lg:inline-flex"
-            >
-              Terms
-            </NavLink>
-            <NavLink
-              to="/today"
-              className="rounded-full bg-[#dc4c3e] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#c84335]"
-            >
-              Open app
-            </NavLink>
-          </div>
-        </div>
-      </header>
-
-      <main className="px-5 py-10 md:px-8 md:py-14">
-        <div className="mx-auto w-full max-w-[1240px]">
-          <div className="max-w-[820px]">
-            <p className="text-sm font-semibold uppercase tracking-[0.24em] text-[#b1775c]">
-              {eyebrow}
-            </p>
-            <h1 className="mt-3 text-4xl font-semibold tracking-tight text-[#221E1C] md:text-5xl">
-              {title}
-            </h1>
-            <p className="mt-4 text-lg leading-8 text-[#6d5c50]">
-              {description}
-            </p>
-          </div>
-          <div className="mt-10">{children}</div>
-        </div>
-      </main>
-    </div>
-  );
-}
-
-function PublicSection({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <section className="min-w-0 rounded-[28px] border border-[var(--app-shell-border)] bg-[var(--app-surface)] p-6 shadow-sm">
-      <h2 className="text-xl font-semibold text-[#221E1C]">{title}</h2>
-      <div className="mt-4 space-y-4 text-sm leading-7 text-[#4d4a45]">
-        {children}
-      </div>
-    </section>
-  );
-}
-
-function MarketingHomePage() {
-  return (
-    <PublicSiteLayout
-      eyebrow="Google Drive task management"
-      title="A fast task app that speaks in natural language and syncs through your own Google Drive."
-      description="Capture work the way you think: dates, projects, priorities, repeats, reminders, and subtasks in one quick line. Sign in with Google once and Emberlist keeps the workspace synchronized across Android and the web."
-    >
-      <div className="grid gap-6 lg:grid-cols-[1.12fr_0.88fr]">
-        <section className="rounded-[32px] border border-[var(--app-shell-border)] bg-[var(--app-surface)] p-6 shadow-sm md:p-8">
-          <div className="flex flex-wrap gap-3">
-            <NavLink
-              to="/today"
-              className="rounded-full bg-[#dc4c3e] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#c84335]"
-            >
-              Open Emberlist
-            </NavLink>
-            <NavLink
-              to="/privacy"
-              className="rounded-full border border-[var(--app-shell-border)] bg-[var(--app-surface-soft)] px-5 py-2.5 text-sm font-semibold text-[#221E1C] transition hover:bg-[var(--app-surface)]"
-            >
-              How sync works
-            </NavLink>
-            <NavLink
-              to="/plugin"
-              className="rounded-full border border-[var(--app-shell-border)] bg-[var(--app-surface-soft)] px-5 py-2.5 text-sm font-semibold text-[#221E1C] transition hover:bg-[var(--app-surface)]"
-            >
-              Use with Codex
-            </NavLink>
-            <a
-              href={GITHUB_REPOSITORY_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="rounded-full border border-[var(--app-shell-border)] bg-[var(--app-surface-soft)] px-5 py-2.5 text-sm font-semibold text-[#221E1C] transition hover:bg-[var(--app-surface)]"
-            >
-              View source
-            </a>
-          </div>
-
-          <div className="mt-8 rounded-[26px] border border-[var(--app-shell-border)] bg-[var(--app-surface-muted)] p-5">
-            <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[#b1775c]">
-              Quick add
-            </p>
-            <p className="mt-3 rounded-2xl border border-[var(--app-shell-border)] bg-[var(--app-surface)] px-4 py-3 text-lg font-semibold text-[#221E1C]">
-              pay rent every month on the 1st at 9am p1 #bills
-            </p>
-            <div className="mt-4 flex flex-wrap gap-2 text-sm font-semibold text-[#6d5c50]">
-              <span className="rounded-full bg-[var(--app-surface)] px-3 py-1">
-                Monthly repeat
-              </span>
-              <span className="rounded-full bg-[var(--app-surface)] px-3 py-1">
-                Priority 1
-              </span>
-              <span className="rounded-full bg-[var(--app-surface)] px-3 py-1">
-                Bills project
-              </span>
-              <span className="rounded-full bg-[var(--app-surface)] px-3 py-1">
-                9 AM reminder
-              </span>
-            </div>
-          </div>
-        </section>
-
-        <div className="grid gap-5">
-          <PublicSection title="Manage it from Codex">
-            <p>
-              Install the Emberlist plugin from this GitHub repository, connect
-              your account, and manage tasks, projects, reminders, and recurring
-              work from a Codex task.
-            </p>
-            <p>
-              <NavLink
-                to="/plugin"
-                className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-              >
-                Install the Codex plugin
-              </NavLink>
-            </p>
-          </PublicSection>
-
-          <PublicSection title="Built for real task maintenance">
-            <p>
-              Emberlist handles recurring work, overdue cleanup, subtasks,
-              projects, sections, reminders, deadlines, bulk actions, and
-              keyboard-first workflows without making capture feel heavy.
-            </p>
-          </PublicSection>
-
-          <PublicSection title="Private by default">
-            <p>
-              Emberlist synchronizes only its own app-specific file in your
-              Google Drive appData folder and never browses your regular Drive
-              documents.
-            </p>
-          </PublicSection>
-        </div>
-
-        <div className="grid gap-5 lg:col-span-2 lg:grid-cols-4">
-          <PublicSection title="Natural language capture">
-            <p>
-              Type tasks with dates, repeats, reminders, projects, priorities,
-              and subtasks in the same place you edit them.
-            </p>
-          </PublicSection>
-
-          <PublicSection title="Reliable workspace cache">
-            <p>
-              An account-bound device cache keeps the interface responsive and
-              queues temporary connection interruptions for automatic sync.
-            </p>
-          </PublicSection>
-
-          <PublicSection title="Private sync">
-            <p>
-              Emberlist does not sell task data or store your workspace on a
-              proprietary server. Sync stays in storage you control.
-            </p>
-          </PublicSection>
-
-          <PublicSection title="Open source">
-            <p>
-              Emberlist is open source, so you can inspect how local storage,
-              recurrence, and Google Drive sync work before trusting it with
-              your task system.
-            </p>
-            <p>
-              <a
-                href={GITHUB_REPOSITORY_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-              >
-                View the repository
-              </a>
-            </p>
-          </PublicSection>
-        </div>
-      </div>
-    </PublicSiteLayout>
-  );
-}
-
-function CodexPluginPage() {
-  return (
-    <PublicSiteLayout
-      eyebrow="Codex plugin"
-      title="Manage Emberlist from Codex."
-      description="Install the plugin directly from the Emberlist GitHub repository, authorize your account, and use structured tools for tasks, projects, reminders, locations, and recurring work."
-    >
-      <div className="grid gap-5 lg:grid-cols-2">
-        <PublicSection title="Install on this machine">
-          <p>
-            The plugin is distributed through Emberlist&apos;s repository
-            marketplace for personal installation. It is not listed in the
-            public OpenAI plugin directory.
-          </p>
-          <ol className="list-decimal space-y-4 pl-5">
-            <li>
-              Add the Emberlist GitHub repository as a Codex marketplace.
-              <pre className="mt-3 overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-                <code>{PLUGIN_MARKETPLACE_COMMAND}</code>
-              </pre>
-            </li>
-            <li>
-              Install the plugin.
-              <pre className="mt-3 overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-                <code>{PLUGIN_INSTALL_COMMAND}</code>
-              </pre>
-            </li>
-            <li>
-              Start a new Codex task, choose Emberlist, and complete the Google
-              authorization screen when prompted.
-            </li>
-          </ol>
-          <p>
-            The repository contains no account secrets. OAuth credentials stay
-            with the Emberlist service and your local Codex installation.
-          </p>
-        </PublicSection>
-
-        <div className="grid gap-5">
-          <PublicSection title="What it can do">
-            <ul className="list-disc space-y-2 pl-5">
-              <li>review and search tasks, projects, reminders, and locations</li>
-              <li>create, edit, move, complete, reopen, and delete workspace items</li>
-              <li>preserve recurrence, reminders, subtasks, and sync conflict rules</li>
-              <li>guide focused Android and web development in this repository</li>
-            </ul>
-          </PublicSection>
-
-          <PublicSection title="Access and control">
-            <p>
-              The plugin requests one broad workspace permission,
-              <span className="font-mono"> emberlist.workspace</span>. You can
-              review its connected client, time zone, and expiry—or disconnect
-              it immediately—from Emberlist Settings.
-            </p>
-            <p>
-              Read the{" "}
-              <NavLink className="font-semibold text-[#dc4c3e]" to="/privacy">
-                privacy policy
-              </NavLink>{" "}
-              and{" "}
-              <NavLink className="font-semibold text-[#dc4c3e]" to="/terms">
-                terms
-              </NavLink>{" "}
-              before connecting.
-            </p>
-          </PublicSection>
-        </div>
-
-        <PublicSection title="Update or remove">
-          <p>Refresh the Git marketplace, then reinstall the plugin:</p>
-          <pre className="overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-            <code>
-              {"codex plugin marketplace upgrade emberlist\n"}
-              {PLUGIN_INSTALL_COMMAND}
-            </code>
-          </pre>
-          <p>
-            Remove it with
-            <span className="font-mono"> codex plugin remove emberlist@emberlist</span>.
-            Disconnecting the Codex grant is a separate action in Emberlist
-            Settings.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Source and support">
-          <p>
-            The plugin bundle and its marketplace manifest are versioned with
-            the Emberlist source code. Review them before installation or open
-            an issue if something is unclear.
-          </p>
-          <p>
-            <a
-              href={`${GITHUB_REPOSITORY_URL}/tree/main/plugins/emberlist`}
-              target="_blank"
-              rel="noreferrer"
-              className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-            >
-              Review the plugin source
-            </a>
-            {" · "}
-            <a
-              href={`mailto:${SUPPORT_EMAIL}`}
-              className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-            >
-              Contact support
-            </a>
-          </p>
-        </PublicSection>
-      </div>
-    </PublicSiteLayout>
-  );
-}
-
-function PrivacyPolicyPage() {
-  return (
-    <PublicSiteLayout
-      eyebrow="Privacy policy"
-      title="How Emberlist stores and uses your data."
-      description={`Last updated ${LEGAL_LAST_UPDATED}. This page explains Google Drive workspace storage, connected Codex clients, and the security metadata Emberlist retains.`}
-    >
-      <div className="grid gap-5">
-        <PublicSection title="What Emberlist collects">
-          <p>
-            Emberlist stores the task data you create in the app, including
-            tasks, projects, sections, reminders, recurrence settings, and
-            related task metadata.
-          </p>
-          <p>
-            Emberlist also reads your Google
-            account email address and basic profile name so the app can show
-            which Google account is currently connected.
-          </p>
-          <p>
-            If you connect a Codex client, Emberlist records the client name,
-            authorization dates, selected time zone, and security metadata
-            needed to operate and protect that connection. Workspace content
-            is processed only while fulfilling an authorized request and is
-            not stored in Emberlist's application database or logs.
-          </p>
-          <p>
-            When anonymous usage analytics are enabled, Emberlist records web
-            page views and allowlisted product events covering onboarding,
-            navigation, task actions, feature use, sync, reminders, backups,
-            and normalized errors. It never sends task content, task dates,
-            project names, locations, Google identity, or raw error messages.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="How data is stored">
-          <p>
-            On the web, Emberlist stores workspace data locally in your browser.
-            On supported clients, it may also store workspace data locally on
-            your device.
-          </p>
-          <p>
-            Emberlist stores its sync file in
-            your Google Drive appData folder. That folder is reserved for
-            app-specific data and is not used to access your ordinary Drive
-            files.
-          </p>
-          <p>
-            Codex connection records are stored in a managed Postgres database.
-            Access and refresh tokens are stored only as hashes, the Google
-            credential needed for the connection is encrypted, and mutation
-            replay records contain request hashes and result identifiers rather
-            than task content.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Connected Codex clients">
-          <p>
-            Emberlist&apos;s Codex plugin is distributed from the public Emberlist
-            GitHub repository for personal installation. It is not listed in
-            OpenAI&apos;s public plugin directory.
-          </p>
-          <p>
-            A connected Codex client receives the single
-            <span className="font-mono"> emberlist.workspace</span> permission.
-            It can read and change the workspace on your behalf, including
-            deleting items or replacing a workspace when you explicitly ask it
-            to do so. You can review and immediately disconnect clients in
-            Settings.
-          </p>
-          <p>
-            Emberlist sends only the data required to answer the authorized
-            tool request to that client. Its handling of the response is also
-            governed by the terms and privacy policy of the client provider.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="How Google Drive access is used">
-          <p>Emberlist uses Google Drive access only to:</p>
-          <ul className="list-disc space-y-2 pl-5">
-            <li>create the Emberlist sync file in your appData folder</li>
-            <li>read the current sync file</li>
-            <li>
-              update the Emberlist sync file as your workspace changes
-            </li>
-          </ul>
-          <p>
-            Emberlist does not use Google Drive access to browse, read, or
-            modify your general Drive documents.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="How Emberlist uses your data">
-          <ul className="list-disc space-y-2 pl-5">
-            <li>to show your tasks and projects inside the app</li>
-            <li>to keep an account-bound device cache responsive</li>
-            <li>
-              to synchronize your workspace between authorized devices
-            </li>
-            <li>to show which account is connected for sync</li>
-            <li>to carry out requests from Codex clients you authorize</li>
-            <li>to understand onboarding, feature adoption, and reliability</li>
-          </ul>
-        </PublicSection>
-
-        <PublicSection title="Anonymous analytics">
-          <p>
-            Web page-view analytics are processed by Vercel. First-party events
-            from web and Android are processed by Emberlist and stored as daily
-            counters, anonymous active-install sets, cohorts, feature-use sets,
-            and version breakdowns in Upstash Redis. Random per-event IDs are
-            retained for 30 days for retry deduplication; aggregate data is
-            retained for up to 400 days.
-          </p>
-          <p>
-            Each event includes an event name, platform, app version, timestamp,
-            a random event ID, a resettable anonymous installation ID, and only
-            event-specific enums, booleans, or broad buckets. Emberlist hashes
-            the installation ID with HMAC-SHA256 before storage and never stores
-            its raw value. Raw IP addresses and user agents are not stored; a
-            short-lived hashed IP is used only for abuse prevention.
-          </p>
-          <p>
-            Analytics are enabled by default and can be disabled at any time
-            in Settings. Disabling analytics immediately stops new events and
-            clears queued events and the local anonymous ID. Enabling it later
-            creates a new ID. You can also reset the ID independently in
-            Settings. Aggregate reports are available only through the private,
-            allowlisted Emberlist admin dashboard.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Sharing and retention">
-          <p>
-            Emberlist does not sell your personal data. Your data is stored
-            in your own Google Drive appData storage and in account-bound
-            device caches.
-          </p>
-          <p>
-            You can sign out, clear account-bound browser data, or export your
-            workspace. Signing out preserves the sync file in your Google Drive.
-          </p>
-          <p>
-            Codex access tokens expire after one hour. Rotating refresh tokens
-            expire after 90 days, grants expire after one year, mutation replay
-            records expire after 24 hours, and security audit records are kept
-            for 30 days. Disconnecting a client deletes its encrypted grant and
-            invalidates its Emberlist tokens without revoking the shared Google
-            authorization used by normal web sync.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Contact">
-          <p>
-            Questions about privacy or Google Drive sync can be sent to{" "}
-            {SUPPORT_EMAIL}.
-          </p>
-        </PublicSection>
-      </div>
-    </PublicSiteLayout>
-  );
-}
-
-function TermsOfServicePage() {
-  return (
-    <PublicSiteLayout
-      eyebrow="Terms of service"
-      title="Terms for using Emberlist."
-      description={`Last updated ${LEGAL_LAST_UPDATED}. These terms are intentionally short and written to match the current state of the app.`}
-    >
-      <div className="grid gap-5">
-        <PublicSection title="Use of the service">
-          <p>
-            Emberlist is a task-management application. You may use it to
-            create, edit, organize, and sync personal or work task data.
-          </p>
-          <p>
-            You agree not to use Emberlist in a way that breaks the service,
-            interferes with other users, or violates applicable law.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Accounts and sync">
-          <p>
-            Google Drive access is required to use an Emberlist workspace. You
-            are responsible for the Google account you authorize and the data
-            stored there.
-          </p>
-          <p>
-            You can sign out at any time while connected. Emberlist synchronizes
-            pending changes, revokes access, and clears its account-bound device
-            cache while preserving the Drive workspace.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Connected tools">
-          <p>
-            You may install Emberlist&apos;s Codex plugin from its GitHub repository
-            and authorize Codex clients to manage your Emberlist workspace.
-            The connection includes broad workspace access, including semantic
-            changes, deletions, raw export and, only when explicitly requested,
-            exact workspace replacement. Review requested actions carefully and
-            disconnect clients you no longer trust from Settings.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Availability and backups">
-          <p>
-            Emberlist is provided on an as-is and as-available basis. Features
-            may change, and sync or storage failures can happen.
-          </p>
-          <p>
-            You are responsible for keeping backups of data you consider
-            important. Emberlist includes local export and backup controls for
-            that reason.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Liability">
-          <p>
-            To the maximum extent allowed by law, Emberlist is not liable for
-            indirect, incidental, special, or consequential damages, including
-            loss of data, interruption of work, or other business or personal
-            losses resulting from use of the app.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Changes and contact">
-          <p>
-            These terms may be updated as Emberlist changes. The page date will
-            be updated when that happens.
-          </p>
-          <p>Questions about these terms can be sent to {SUPPORT_EMAIL}.</p>
-        </PublicSection>
-      </div>
-    </PublicSiteLayout>
-  );
-}
-
 function buildFeedbackMailto(
   subject: string,
   pathname: string,
@@ -3870,6 +3319,8 @@ function buildFeedbackMailto(
 }
 
 function TodayPage({
+  todayStartMs,
+  data,
   payload,
   onboardingState,
   onOpenOnboardingTask,
@@ -3891,6 +3342,8 @@ function TodayPage({
   onSaveTask,
   onDuplicateTask,
 }: {
+  todayStartMs: number;
+  data: TodayViewData;
   payload: SyncPayload;
   onboardingState: OnboardingState | null;
   onOpenOnboardingTask: (
@@ -3922,27 +3375,9 @@ function TodayPage({
   onSaveTask: (taskId: string, draft: TaskDraft) => Promise<void> | void;
   onDuplicateTask: (taskId: string) => Promise<string | null>;
 }) {
-  const todayStartMs = useTodayStartMs();
   const openTaskEditor = (taskId: string) =>
     onOpenQuickAdd({ editTaskId: taskId });
-  const data = useMemo(
-    () =>
-      getTodayViewData(payload, todayStartMs, endOfDay(todayStartMs).getTime()),
-    [payload, todayStartMs],
-  );
   const projects = useMemo(() => getActiveProjects(payload), [payload]);
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [activeDialog, setActiveDialog] = useState<
-    | null
-    | "reschedule-selected"
-    | "reschedule-overdue"
-    | "move"
-    | "priority"
-    | "delete"
-  >(null);
   const [rowActionState, setRowActionState] = useState<{
     mode: "reschedule" | "priority" | "deadline" | "reminders" | "move";
     taskId: string;
@@ -3951,34 +3386,14 @@ function TodayPage({
   const [activeDropGroup, setActiveDropGroup] = useState<
     "overdue" | "today" | null
   >(null);
+  const [rescheduleOverdue, setRescheduleOverdue] = useState(false);
+  const [completedCollapsed, setCompletedCollapsed] = useState(true);
   const visibleTasks = useMemo(
-    () =>
-      showCompletedToday
-        ? [...data.overdue, ...data.today, ...data.completedToday]
-        : [...data.overdue, ...data.today],
-    [data.completedToday, data.overdue, data.today, showCompletedToday],
+    () => getSelectableTodayTasks(data, showCompletedToday && !completedCollapsed),
+    [data, showCompletedToday, completedCollapsed],
   );
-  const visibleTaskIds = useMemo(
-    () => new Set(visibleTasks.map((task) => task.id)),
-    [visibleTasks],
-  );
-  const selectedIds = useMemo(
-    () =>
-      Array.from(selectedTaskIds).filter((taskId) =>
-        visibleTaskIds.has(taskId),
-      ),
-    [selectedTaskIds, visibleTaskIds],
-  );
-  const selectedTasks = useMemo(
-    () =>
-      selectedIds
-        .map(
-          (taskId) => visibleTasks.find((task) => task.id === taskId) ?? null,
-        )
-        .filter((task): task is Task => task !== null),
-    [selectedIds, visibleTasks],
-  );
-  const selectedCount = selectedIds.length;
+  const selection = useTaskSelection(visibleTasks);
+  const showWelcome = onboardingState?.status === "active" && !hasLiveTasks(payload);
 
   function readDraggedTaskId(event: DragEvent<HTMLElement>) {
     const directValue = activeDraggedTaskId?.trim();
@@ -4013,122 +3428,6 @@ function TodayPage({
     };
   }
 
-  function clearSelection() {
-    setSelectionMode(false);
-    setSelectedTaskIds(new Set());
-  }
-
-  function toggleSelection(taskId: string) {
-    setSelectedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  }
-
-  function openSelection() {
-    setSelectionMode(true);
-  }
-
-  function openDateDialog(mode: "reschedule-selected" | "reschedule-overdue") {
-    setActiveDialog(mode);
-  }
-
-  function closeDialog() {
-    setActiveDialog(null);
-  }
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        event.preventDefault();
-        setSelectionMode(true);
-        setSelectedTaskIds(new Set(visibleTasks.map((task) => task.id)));
-        return;
-      }
-
-      if (selectionMode && !activeDialog) {
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "t"
-        ) {
-          event.preventDefault();
-          openDateDialog("reschedule-selected");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "v"
-        ) {
-          event.preventDefault();
-          setActiveDialog("move");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "p"
-        ) {
-          event.preventDefault();
-          setActiveDialog("priority");
-          return;
-        }
-        if (event.key === "Delete" || event.key === "Backspace") {
-          event.preventDefault();
-          setActiveDialog("delete");
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
-        if (activeDialog) {
-          event.preventDefault();
-          closeDialog();
-          return;
-        }
-        if (selectionMode) {
-          event.preventDefault();
-          clearSelection();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialog, selectionMode, visibleTasks]);
-
-  function submitMove(projectId: string | null) {
-    if (!selectedIds.length) return;
-    onMoveTasksToProject(selectedIds, projectId);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitPriority(priority: Priority) {
-    if (!selectedIds.length) return;
-    onSetTasksPriority(selectedIds, priority);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitDelete() {
-    if (!selectedIds.length) return;
-    onDeleteTasks(selectedIds);
-    closeDialog();
-    clearSelection();
-  }
-
   function renderTaskRowActions(task: Task) {
     if (task.status !== "OPEN") return null;
     return (
@@ -4154,9 +3453,9 @@ function TodayPage({
   return (
     <div
       className="w-full space-y-4"
-      data-task-selection-mode={selectionMode ? "true" : undefined}
+      data-task-selection-mode={selection.selectionMode ? "true" : undefined}
     >
-      {onboardingState?.status === "active" && !hasLiveTasks(payload) ? (
+      {showWelcome ? (
         <FirstRunWelcome
           onAddTask={() => onOpenOnboardingTask()}
           onChooseExample={(id, value) => onOpenOnboardingTask(value, id)}
@@ -4164,70 +3463,16 @@ function TodayPage({
         />
       ) : null}
 
-      {showSelectionButtons || selectionMode ? (
-        <div className="flex flex-wrap items-center gap-2 px-3">
-          <button
-            type="button"
-            onClick={() => selectionMode ? clearSelection() : openSelection()}
-            className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
-              selectionMode
-                ? "border border-[#F3B7A4] bg-[#FFF5F1] text-[#B64B28] hover:bg-[#FDE9E1]"
-                : "border border-[#E1D5CA] bg-[var(--app-surface)] text-[#1E2D2F] hover:bg-[var(--app-surface-soft)]"
-            }`}
-          >
-            {selectionMode ? "Cancel selection" : "Select tasks"}
-          </button>
-          {selectionMode ? (
-            <span className="rounded-full bg-[var(--app-surface-soft)] px-3 py-2 text-sm font-semibold text-[#6D5C50]">
-              {selectedCount} selected
-            </span>
-          ) : null}
-        </div>
-      ) : null}
+      <TaskSelectionToolbar
+        selection={selection}
+        showSelectionButtons={showSelectionButtons}
+      />
 
-      {selectionMode ? (
-        <section className="rounded-[24px] border border-[#E1D5CA] bg-[var(--app-surface)] p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => openDateDialog("reschedule-selected")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Reschedule
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("move")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Move
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("priority")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Priority
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("delete")}
-              className="rounded-full border border-[#F3B7A4] bg-[#FFF5F1] px-4 py-2 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE9E1] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Delete
-            </button>
-          </div>
-        </section>
-      ) : null}
-
-      <TaskGroupGrid>
+      <div className="space-y-6">
         {data.overdue.length ? (
           <TaskGroup
             title="Overdue"
+            overdue
             payload={payload}
             todayStartMs={todayStartMs}
             tasks={data.overdue}
@@ -4236,10 +3481,7 @@ function TodayPage({
             onReorderTask={onReorderTask}
             onReparentTaskAsSubtask={onReparentTaskAsSubtask}
             onOpenTask={openTaskEditor}
-            selectionMode={selectionMode}
-            selectedTaskIds={selectedTaskIds}
-            onToggleSelection={toggleSelection}
-            onStartSelection={openSelection}
+            {...selection.rowProps}
             onPromoteSubtask={onPromoteSubtask}
             rowActions={renderTaskRowActions}
             dropTargetState={{
@@ -4253,8 +3495,9 @@ function TodayPage({
             headerActions={
               <button
                 type="button"
-                onClick={() => openDateDialog("reschedule-overdue")}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-3 py-1.5 text-xs font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-soft)]"
+                onClick={() => setRescheduleOverdue(true)}
+                disabled={selection.selectionMode}
+                className="disabled:cursor-not-allowed disabled:opacity-50 rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-3 py-1.5 text-xs font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-soft)]"
               >
                 Reschedule overdue
               </button>
@@ -4262,37 +3505,47 @@ function TodayPage({
           />
         ) : null}
 
-        <div data-onboarding-target="today-due">
-          <TaskGroup
-            title="Due today"
-            payload={payload}
-            todayStartMs={todayStartMs}
-            tasks={data.today}
-            emptyMessage={
-              !hasLiveTasks(payload)
-                ? "Nothing due today. Use + to add a task; tasks without dates live in Inbox."
-                : "No tasks due today."
-            }
-            onToggleTask={onToggleTask}
-            onReorderTask={onReorderTask}
-            onReparentTaskAsSubtask={onReparentTaskAsSubtask}
-            onOpenTask={openTaskEditor}
-            selectionMode={selectionMode}
-            selectedTaskIds={selectedTaskIds}
-            onToggleSelection={toggleSelection}
-            onStartSelection={openSelection}
-            onPromoteSubtask={onPromoteSubtask}
-            rowActions={renderTaskRowActions}
-            dropTargetState={{
-              active: activeDropGroup === "today",
-              hint: "Drop task here to make it due today.",
-              ...getTodayGroupDropHandlers("today", todayStartMs),
-            }}
-            hideDueDate
-          />
-        </div>
+        {data.today.length === 0 && data.overdue.length === 0 ? (
+          showWelcome ? null : (
+            <section data-onboarding-target="today-due" className="py-12 text-center">
+              <Sunrise className="mx-auto text-[#bc512c]" size={34} aria-hidden />
+              <h2 className="mt-4 text-xl font-semibold">You’re all caught up</h2>
+              <p className="mt-1 text-sm text-[#6d625a]">Nothing else is due today.</p>
+              <button
+                type="button"
+                onClick={() => onOpenQuickAdd()}
+                className="mt-4 inline-flex items-center gap-1 rounded-lg px-3 py-2 text-sm font-semibold text-[#ad3622] hover:bg-[#fff2eb]"
+              >
+                <Plus size={17} /> Add a task for today
+              </button>
+            </section>
+          )
+        ) : (
+          <div data-onboarding-target="today-due">
+            <TaskGroup
+              title="Due today"
+              payload={payload}
+              todayStartMs={todayStartMs}
+              tasks={data.today}
+              emptyMessage="No other tasks are due today."
+              onToggleTask={onToggleTask}
+              onReorderTask={onReorderTask}
+              onReparentTaskAsSubtask={onReparentTaskAsSubtask}
+              onOpenTask={openTaskEditor}
+              {...selection.rowProps}
+              onPromoteSubtask={onPromoteSubtask}
+              rowActions={renderTaskRowActions}
+              dropTargetState={{
+                active: activeDropGroup === "today",
+                hint: "Drop task here to make it due today.",
+                ...getTodayGroupDropHandlers("today", todayStartMs),
+              }}
+              hideDueDate
+            />
+          </div>
+        )}
 
-        {showCompletedToday ? (
+        {showCompletedToday && data.completedToday.length > 0 ? (
           <TaskGroup
             title="Completed today"
             payload={payload}
@@ -4303,117 +3556,33 @@ function TodayPage({
             onReparentTaskAsSubtask={onReparentTaskAsSubtask}
             onOpenTask={openTaskEditor}
             collapsible
-            defaultCollapsed
-            selectionMode={selectionMode}
-            selectedTaskIds={selectedTaskIds}
-            onToggleSelection={toggleSelection}
-            onStartSelection={openSelection}
+            collapsed={completedCollapsed}
+            onCollapsedChange={setCompletedCollapsed}
+            {...selection.rowProps}
             onPromoteSubtask={onPromoteSubtask}
             rowActions={renderTaskRowActions}
           />
         ) : null}
-      </TaskGroupGrid>
+      </div>
 
-      {activeDialog === "reschedule-selected" ? (
-        <RescheduleDialog
-          title="Reschedule tasks"
-          description={`Choose a new date for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          tasks={selectedTasks}
-          onClose={closeDialog}
-          onRescheduleTasks={(taskIds, dueAt) => {
-            onRescheduleTasks(taskIds, dueAt);
-            clearSelection();
-          }}
-          onPostponeTasks={(taskIds) => {
-            onPostponeTasks(taskIds);
-            clearSelection();
-          }}
-        />
-      ) : null}
+      <TaskSelectionDialog
+        selection={selection}
+        destinations={projects}
+        onMove={onMoveTasksToProject}
+        onRescheduleTasks={onRescheduleTasks}
+        onPostponeTasks={onPostponeTasks}
+        onSetTasksPriority={onSetTasksPriority}
+        onDeleteTasks={onDeleteTasks}
+      />
 
-      {activeDialog === "reschedule-overdue" ? (
+      {rescheduleOverdue ? (
         <RescheduleDialog
           title="Reschedule overdue tasks"
           description={`Choose a new date for ${data.overdue.length} overdue task${data.overdue.length === 1 ? "" : "s"}.`}
           tasks={data.overdue}
-          onClose={closeDialog}
+          onClose={() => setRescheduleOverdue(false)}
           onRescheduleTasks={onRescheduleTasks}
           onPostponeTasks={onPostponeTasks}
-        />
-      ) : null}
-
-      {activeDialog === "move" ? (
-        <ChoiceDialog
-          title="Move tasks"
-          description={`Move ${selectedCount} selected task${selectedCount === 1 ? "" : "s"} into a project or back to Inbox.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => submitMove(null)}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-            >
-              Inbox
-            </button>
-            {projects.map((project) => (
-              <button
-                key={project.id}
-                type="button"
-                onClick={() => submitMove(project.id)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {project.name}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "priority" ? (
-        <ChoiceDialog
-          title="Change priority"
-          description={`Update the priority for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            {(["P1", "P2", "P3", "P4"] as Priority[]).map((priority) => (
-              <button
-                key={priority}
-                type="button"
-                onClick={() => submitPriority(priority)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {priority}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "delete" ? (
-        <ChoiceDialog
-          title="Delete tasks"
-          description={`Delete ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}? This syncs as tombstones.`}
-          onClose={closeDialog}
-          footer={
-            <div className="flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={closeDialog}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-soft)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={submitDelete}
-                className="rounded-full bg-[#B64B28] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#9e4122]"
-              >
-                Delete tasks
-              </button>
-            </div>
-          }
         />
       ) : null}
     </div>
@@ -4421,6 +3590,8 @@ function TodayPage({
 }
 
 function UpcomingPage({
+  todayStartMs,
+  overdue,
   payload,
   showSelectionButtons,
   onOpenQuickAdd,
@@ -4438,6 +3609,8 @@ function UpcomingPage({
   onSaveTask,
   onDuplicateTask,
 }: {
+  todayStartMs: number;
+  overdue: Task[];
   payload: SyncPayload;
   showSelectionButtons: boolean;
   onOpenQuickAdd: (overrides?: Partial<QuickAddContext>) => void;
@@ -4462,35 +3635,9 @@ function UpcomingPage({
   onSaveTask: (taskId: string, draft: TaskDraft) => Promise<void> | void;
   onDuplicateTask: (taskId: string) => Promise<string | null>;
 }) {
-  const todayStartMs = useTodayStartMs();
   const openTaskEditor = (taskId: string) =>
     onOpenQuickAdd({ editTaskId: taskId });
-  const todayData = useMemo(
-    () =>
-      getTodayViewData(payload, todayStartMs, endOfDay(todayStartMs).getTime()),
-    [payload, todayStartMs],
-  );
   const projects = useMemo(() => getActiveProjects(payload), [payload]);
-  const groups = useMemo(() => getUpcomingGroups(payload), [payload]);
-  const completedTasks = useMemo(
-    () => getUpcomingCompletedTasks(payload),
-    [payload],
-  );
-  const visibleTasks = useMemo(
-    () => getUpcomingOpenTasks(payload, todayStartMs),
-    [payload, todayStartMs],
-  );
-  const visibleTaskIds = useMemo(
-    () => new Set(visibleTasks.map((task) => task.id)),
-    [visibleTasks],
-  );
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [activeDialog, setActiveDialog] = useState<
-    null | "reschedule-selected" | "move" | "priority" | "delete"
-  >(null);
   const [rowActionState, setRowActionState] = useState<{
     mode: "reschedule" | "priority" | "deadline" | "reminders" | "move";
     taskId: string;
@@ -4505,156 +3652,36 @@ function UpcomingPage({
         ? "agenda"
         : "calendar",
   );
+  const showAgenda = upcomingView === "agenda";
+  const groups = useMemo(
+    () => showAgenda ? getUpcomingGroups(payload, todayStartMs) : [],
+    [payload, showAgenda, todayStartMs],
+  );
+  const completedTasks = useMemo(
+    () => showAgenda ? getUpcomingCompletedTasks(payload, todayStartMs) : [],
+    [payload, showAgenda, todayStartMs],
+  );
+  const visibleTasks = useMemo(
+    () => showAgenda ? getUpcomingOpenTasks(overdue, groups) : [],
+    [groups, overdue, showAgenda],
+  );
   const calendarTasks = useMemo(
-    () =>
-      payload.tasks.filter(
-        (task) => !task.deletedAt && task.status === "OPEN",
-      ),
-    [payload.tasks],
+    () => showAgenda ? [] : payload.tasks.filter(
+      (task) => !task.deletedAt && task.status === "OPEN",
+    ),
+    [payload.tasks, showAgenda],
   );
-  const selectedIds = useMemo(
-    () =>
-      Array.from(selectedTaskIds).filter((taskId) =>
-        visibleTaskIds.has(taskId),
-      ),
-    [selectedTaskIds, visibleTaskIds],
-  );
-  const selectedTasks = useMemo(
-    () =>
-      selectedIds
-        .map(
-          (taskId) => visibleTasks.find((task) => task.id === taskId) ?? null,
-        )
-        .filter((task): task is Task => task !== null),
-    [selectedIds, visibleTasks],
-  );
-  const selectedCount = selectedIds.length;
+  const selection = useTaskSelection(visibleTasks, showAgenda);
 
   useEffect(() => {
     setStoredItem("emberlist.upcomingView", upcomingView);
   }, [upcomingView]);
-
-  function clearSelection() {
-    setSelectionMode(false);
-    setSelectedTaskIds(new Set());
-  }
-
-  function toggleSelection(taskId: string) {
-    setSelectedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  }
-
-  function openSelection() {
-    setSelectionMode(true);
-  }
-
-  function openDateDialog() {
-    setActiveDialog("reschedule-selected");
-  }
-
-  function closeDialog() {
-    setActiveDialog(null);
-  }
 
   function readDraggedTaskId(event: DragEvent<HTMLElement>) {
     const directValue = activeDraggedTaskId?.trim();
     if (directValue) return directValue;
     const transferValue = event.dataTransfer.getData("text/task-id").trim();
     return transferValue || null;
-  }
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        event.preventDefault();
-        setSelectionMode(true);
-        setSelectedTaskIds(new Set(visibleTasks.map((task) => task.id)));
-        return;
-      }
-
-      if (selectionMode && !activeDialog) {
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "t"
-        ) {
-          event.preventDefault();
-          openDateDialog();
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "v"
-        ) {
-          event.preventDefault();
-          setActiveDialog("move");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "p"
-        ) {
-          event.preventDefault();
-          setActiveDialog("priority");
-          return;
-        }
-        if (event.key === "Delete" || event.key === "Backspace") {
-          event.preventDefault();
-          setActiveDialog("delete");
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
-        if (activeDialog) {
-          event.preventDefault();
-          closeDialog();
-          return;
-        }
-        if (selectionMode) {
-          event.preventDefault();
-          clearSelection();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialog, selectionMode, visibleTasks]);
-
-  function submitMove(projectId: string | null) {
-    if (!selectedIds.length) return;
-    onMoveTasksToProject(selectedIds, projectId);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitPriority(priority: Priority) {
-    if (!selectedIds.length) return;
-    onSetTasksPriority(selectedIds, priority);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitDelete() {
-    if (!selectedIds.length) return;
-    onDeleteTasks(selectedIds);
-    closeDialog();
-    clearSelection();
   }
 
   function renderTaskRowActions(task: Task) {
@@ -4711,86 +3738,28 @@ function UpcomingPage({
   return (
     <div
       className="space-y-6"
-      data-task-selection-mode={selectionMode ? "true" : undefined}
+      data-task-selection-mode={selection.selectionMode ? "true" : undefined}
     >
       <div className="flex justify-end px-1">{viewToggle}</div>
-      {showSelectionButtons || selectionMode ? (
-        <div className="flex flex-wrap items-center gap-2 px-3">
-          <button
-            type="button"
-            onClick={() => selectionMode ? clearSelection() : openSelection()}
-            className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
-              selectionMode
-                ? "border border-[#F3B7A4] bg-[#FFF5F1] text-[#B64B28] hover:bg-[#FDE9E1]"
-                : "border border-[#E1D5CA] bg-[var(--app-surface)] text-[#1E2D2F] hover:bg-[var(--app-surface-soft)]"
-            }`}
-          >
-            {selectionMode ? "Cancel selection" : "Select tasks"}
-          </button>
-          {selectionMode ? (
-            <span className="rounded-full bg-[var(--app-surface-soft)] px-3 py-2 text-sm font-semibold text-[#6D5C50]">
-              {selectedCount} selected
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
-      {selectionMode ? (
-        <section className="rounded-[24px] border border-[#E1D5CA] bg-[var(--app-surface)] p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={openDateDialog}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Reschedule
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("move")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Move
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("priority")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Priority
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("delete")}
-              className="rounded-full border border-[#F3B7A4] bg-[#FFF5F1] px-4 py-2 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE9E1] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Delete
-            </button>
-          </div>
-        </section>
-      ) : null}
+      <TaskSelectionToolbar
+        selection={selection}
+        showSelectionButtons={showSelectionButtons}
+      />
 
       <TaskTimelineColumn>
-      {todayData.overdue.length ? (
+      {overdue.length ? (
         <TaskGroup
           title="Still overdue"
           payload={payload}
           todayStartMs={todayStartMs}
-          tasks={todayData.overdue}
+          tasks={overdue}
           emptyMessage="Nothing overdue."
           onToggleTask={onToggleTask}
           onReorderTask={onReorderTask}
           onReparentTaskAsSubtask={onReparentTaskAsSubtask}
           onPromoteSubtask={onPromoteSubtask}
           onOpenTask={openTaskEditor}
-          selectionMode={selectionMode}
-          selectedTaskIds={selectedTaskIds}
-          onToggleSelection={toggleSelection}
-          onStartSelection={openSelection}
+          {...selection.rowProps}
           rowActions={renderTaskRowActions}
         />
       ) : null}
@@ -4846,10 +3815,7 @@ function UpcomingPage({
               onReparentTaskAsSubtask={onReparentTaskAsSubtask}
               onPromoteSubtask={onPromoteSubtask}
               onOpenTask={openTaskEditor}
-              selectionMode={selectionMode}
-              selectedTaskIds={selectedTaskIds}
-              onToggleSelection={toggleSelection}
-              onStartSelection={openSelection}
+              {...selection.rowProps}
               rowActions={renderTaskRowActions}
             />
           </div>
@@ -4879,97 +3845,15 @@ function UpcomingPage({
       ) : null}
       </TaskTimelineColumn>
 
-      {activeDialog === "reschedule-selected" ? (
-        <RescheduleDialog
-          title="Reschedule tasks"
-          description={`Choose a new date for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          tasks={selectedTasks}
-          onClose={closeDialog}
-          onRescheduleTasks={(taskIds, dueAt) => {
-            onRescheduleTasks(taskIds, dueAt);
-            clearSelection();
-          }}
-          onPostponeTasks={(taskIds) => {
-            onPostponeTasks(taskIds);
-            clearSelection();
-          }}
-        />
-      ) : null}
-
-      {activeDialog === "move" ? (
-        <ChoiceDialog
-          title="Move tasks"
-          description={`Move ${selectedCount} selected task${selectedCount === 1 ? "" : "s"} into a project or back to Inbox.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => submitMove(null)}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-            >
-              Inbox
-            </button>
-            {projects.map((project) => (
-              <button
-                key={project.id}
-                type="button"
-                onClick={() => submitMove(project.id)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {project.name}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "priority" ? (
-        <ChoiceDialog
-          title="Change priority"
-          description={`Update the priority for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            {(["P1", "P2", "P3", "P4"] as Priority[]).map((priority) => (
-              <button
-                key={priority}
-                type="button"
-                onClick={() => submitPriority(priority)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {priority}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "delete" ? (
-        <ChoiceDialog
-          title="Delete tasks"
-          description={`Delete ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}? This syncs as tombstones.`}
-          onClose={closeDialog}
-          footer={
-            <div className="flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={closeDialog}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-soft)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={submitDelete}
-                className="rounded-full bg-[#B64B28] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#9e4122]"
-              >
-                Delete tasks
-              </button>
-            </div>
-          }
-        />
-      ) : null}
+      <TaskSelectionDialog
+        selection={selection}
+        destinations={projects}
+        onMove={onMoveTasksToProject}
+        onRescheduleTasks={onRescheduleTasks}
+        onPostponeTasks={onPostponeTasks}
+        onSetTasksPriority={onSetTasksPriority}
+        onDeleteTasks={onDeleteTasks}
+      />
     </div>
   );
 }
@@ -5020,21 +3904,14 @@ function SearchPage({
 }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const openTaskEditor = (taskId: string) =>
     onOpenQuickAdd({ editTaskId: taskId });
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
   const [userFilters, setUserFilters] = useState<Set<SearchFilter>>(new Set());
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
   const [isMobileFilterDialogOpen, setIsMobileFilterDialogOpen] =
     useState(false);
-  const [activeDialog, setActiveDialog] = useState<
-    null | "reschedule" | "move" | "priority" | "delete"
-  >(null);
   const [rowActionState, setRowActionState] = useState<{
     mode: "reschedule" | "priority" | "deadline" | "reminders" | "move";
     taskId: string;
@@ -5066,44 +3943,13 @@ function SearchPage({
   }, [forcedFilter, userFilters]);
   const activeFilterCount = filters.has("ALL") ? 0 : filters.size;
   const showingArchived = filters.has("ARCHIVED");
-  const results = useMemo(
-    () => (showingArchived ? [] : searchTasks(payload, deferredQuery, filters)),
-    [deferredQuery, filters, payload, showingArchived],
-  );
-  const completedResults = useMemo(
-    () =>
-      showingArchived
-        ? []
-        : searchCompletedTasks(payload, deferredQuery, filters),
-    [deferredQuery, filters, payload, showingArchived],
-  );
-  const archivedResults = useMemo(
-    () =>
-      showingArchived
-        ? searchArchivedTasks(payload, deferredQuery, filters)
-        : [],
-    [deferredQuery, filters, payload, showingArchived],
+  const search = useMemo(() => createTaskSearch(payload), [payload]);
+  const { open: results, completed: completedResults, archived: archivedResults } = useMemo(
+    () => search(deferredQuery, filters, todayStartMs),
+    [deferredQuery, filters, search, todayStartMs],
   );
   const projects = useMemo(() => getActiveProjects(payload), [payload]);
-  const visibleTaskIds = useMemo(
-    () => new Set(results.map((task) => task.id)),
-    [results],
-  );
-  const selectedIds = useMemo(
-    () =>
-      Array.from(selectedTaskIds).filter((taskId) =>
-        visibleTaskIds.has(taskId),
-      ),
-    [selectedTaskIds, visibleTaskIds],
-  );
-  const selectedTasks = useMemo(
-    () =>
-      selectedIds
-        .map((taskId) => results.find((task) => task.id === taskId) ?? null)
-        .filter((task): task is Task => task !== null),
-    [results, selectedIds],
-  );
-  const selectedCount = selectedIds.length;
+  const selection = useTaskSelection(results, !showingArchived);
 
   function toggleFilter(filter: SearchFilter) {
     if (forcedFilter && filter === forcedFilter) return;
@@ -5124,128 +3970,12 @@ function SearchPage({
     });
   }
 
-  function clearSelection() {
-    setSelectionMode(false);
-    setSelectedTaskIds(new Set());
-  }
-
-  function toggleSelection(taskId: string) {
-    setSelectedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  }
-
-  function openSelection() {
-    setSelectionMode(true);
-  }
-
-  function openDateDialog() {
-    setActiveDialog("reschedule");
-  }
-
-  function closeDialog() {
-    setActiveDialog(null);
-  }
-
   useEffect(() => {
     const focusToken = (location as { state?: { focusSearchToken?: number } })
       .state?.focusSearchToken;
     if (!focusToken) return;
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [location]);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        event.preventDefault();
-        setSelectionMode(true);
-        setSelectedTaskIds(new Set(results.map((task) => task.id)));
-        return;
-      }
-
-      if (selectionMode && !activeDialog) {
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "t"
-        ) {
-          event.preventDefault();
-          openDateDialog();
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "v"
-        ) {
-          event.preventDefault();
-          setActiveDialog("move");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "p"
-        ) {
-          event.preventDefault();
-          setActiveDialog("priority");
-          return;
-        }
-        if (event.key === "Delete" || event.key === "Backspace") {
-          event.preventDefault();
-          setActiveDialog("delete");
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
-        if (activeDialog) {
-          event.preventDefault();
-          closeDialog();
-          return;
-        }
-        if (selectionMode) {
-          event.preventDefault();
-          clearSelection();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialog, results, selectionMode]);
-
-  function submitMove(projectId: string | null) {
-    if (!selectedIds.length) return;
-    onMoveTasksToProject(selectedIds, projectId);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitPriority(priority: Priority) {
-    if (!selectedIds.length) return;
-    onSetTasksPriority(selectedIds, priority);
-    closeDialog();
-    clearSelection();
-  }
-
-  function submitDelete() {
-    if (!selectedIds.length) return;
-    onDeleteTasks(selectedIds);
-    closeDialog();
-    clearSelection();
-  }
 
   function renderTaskRowActions(task: Task) {
     if (task.status === "COMPLETED") return null;
@@ -5298,27 +4028,13 @@ function SearchPage({
   return (
     <div
       className="space-y-6"
-      data-task-selection-mode={selectionMode ? "true" : undefined}
+      data-task-selection-mode={selection.selectionMode ? "true" : undefined}
     >
-      {!showingArchived && (showSelectionButtons || selectionMode) ? (
-        <div className="flex flex-wrap items-center gap-2 px-3">
-          <button
-            type="button"
-            onClick={() => selectionMode ? clearSelection() : openSelection()}
-            className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
-              selectionMode
-                ? "border border-[#F3B7A4] bg-[#FFF5F1] text-[#B64B28] hover:bg-[#FDE9E1]"
-                : "border border-[#E1D5CA] bg-[var(--app-surface)] text-[#1E2D2F] hover:bg-[var(--app-surface-soft)]"
-            }`}
-          >
-            {selectionMode ? "Cancel selection" : "Select tasks"}
-          </button>
-          {selectionMode ? (
-            <span className="rounded-full bg-[var(--app-surface-soft)] px-3 py-2 text-sm font-semibold text-[#6D5C50]">
-              {selectedCount} selected
-            </span>
-          ) : null}
-        </div>
+      {!showingArchived ? (
+        <TaskSelectionToolbar
+          selection={selection}
+          showSelectionButtons={showSelectionButtons}
+        />
       ) : null}
 
       <TaskGroupGrid>
@@ -5376,44 +4092,6 @@ function SearchPage({
       </section>
       </TaskGroupGrid>
 
-      {selectionMode ? (
-        <section className="rounded-[24px] border border-[#E1D5CA] bg-[var(--app-surface)] p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={openDateDialog}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Reschedule
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("move")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Move
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("priority")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Priority
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("delete")}
-              className="rounded-full border border-[#F3B7A4] bg-[#FFF5F1] px-4 py-2 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE9E1] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Delete
-            </button>
-          </div>
-        </section>
-      ) : null}
 
       <TaskGroupGrid>
       {!showingArchived ? (
@@ -5428,10 +4106,7 @@ function SearchPage({
           onReparentTaskAsSubtask={onReparentTaskAsSubtask}
           onPromoteSubtask={onPromoteSubtask}
           onOpenTask={openTaskEditor}
-          selectionMode={selectionMode}
-          selectedTaskIds={selectedTaskIds}
-          onToggleSelection={toggleSelection}
-          onStartSelection={openSelection}
+          {...selection.rowProps}
           rowActions={renderTaskRowActions}
         />
       ) : null}
@@ -5469,22 +4144,15 @@ function SearchPage({
       ) : null}
       </TaskGroupGrid>
 
-      {activeDialog === "reschedule" ? (
-        <RescheduleDialog
-          title="Reschedule tasks"
-          description={`Choose a new date for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          tasks={selectedTasks}
-          onClose={closeDialog}
-          onRescheduleTasks={(taskIds, dueAt) => {
-            onRescheduleTasks(taskIds, dueAt);
-            clearSelection();
-          }}
-          onPostponeTasks={(taskIds) => {
-            onPostponeTasks(taskIds);
-            clearSelection();
-          }}
-        />
-      ) : null}
+      <TaskSelectionDialog
+        selection={selection}
+        destinations={projects}
+        onMove={onMoveTasksToProject}
+        onRescheduleTasks={onRescheduleTasks}
+        onPostponeTasks={onPostponeTasks}
+        onSetTasksPriority={onSetTasksPriority}
+        onDeleteTasks={onDeleteTasks}
+      />
 
       {isMobileFilterDialogOpen ? (
         <ChoiceDialog
@@ -5521,81 +4189,6 @@ function SearchPage({
             })}
           </div>
         </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "move" ? (
-        <ChoiceDialog
-          title="Move tasks"
-          description={`Move ${selectedCount} selected task${selectedCount === 1 ? "" : "s"} into a project or back to Inbox.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => submitMove(null)}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-            >
-              Inbox
-            </button>
-            {projects.map((project) => (
-              <button
-                key={project.id}
-                type="button"
-                onClick={() => submitMove(project.id)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {project.name}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "priority" ? (
-        <ChoiceDialog
-          title="Change priority"
-          description={`Update the priority for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            {(["P1", "P2", "P3", "P4"] as Priority[]).map((priority) => (
-              <button
-                key={priority}
-                type="button"
-                onClick={() => submitPriority(priority)}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {priority}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "delete" ? (
-        <ChoiceDialog
-          title="Delete tasks"
-          description={`Delete ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}? This syncs as tombstones.`}
-          onClose={closeDialog}
-          footer={
-            <div className="flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={closeDialog}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-soft)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={submitDelete}
-                className="rounded-full bg-[#B64B28] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#9e4122]"
-              >
-                Delete tasks
-              </button>
-            </div>
-          }
-        />
       ) : null}
     </div>
   );
@@ -5643,134 +4236,18 @@ function InboxPage({
   onSaveTask: (taskId: string, draft: TaskDraft) => Promise<void> | void;
   onDuplicateTask: (taskId: string) => Promise<string | null>;
 }) {
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const openTaskEditor = (taskId: string) =>
     onOpenQuickAdd({ editTaskId: taskId });
-  const tasks = getInboxTasks(payload);
-  const completedTasks = getCompletedInboxTasks(payload);
+  const tasks = useMemo(() => getInboxTasks(payload), [payload]);
+  const completedTasks = useMemo(() => getCompletedInboxTasks(payload), [payload]);
   const projects = useMemo(() => getActiveProjects(payload), [payload]);
-  const visibleTaskIds = useMemo(
-    () => new Set(tasks.map((task) => task.id)),
-    [tasks],
-  );
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [activeDialog, setActiveDialog] = useState<
-    null | "reschedule" | "move" | "priority" | "delete"
-  >(null);
   const [rowActionState, setRowActionState] = useState<{
     mode: "reschedule" | "priority" | "deadline" | "reminders" | "move";
     taskId: string;
     anchorRect?: DOMRect | null;
   } | null>(null);
-  const selectedIds = useMemo(
-    () =>
-      Array.from(selectedTaskIds).filter((taskId) =>
-        visibleTaskIds.has(taskId),
-      ),
-    [selectedTaskIds, visibleTaskIds],
-  );
-  const selectedTasks = useMemo(
-    () =>
-      selectedIds
-        .map((taskId) => tasks.find((task) => task.id === taskId) ?? null)
-        .filter((task): task is Task => task !== null),
-    [selectedIds, tasks],
-  );
-  const selectedCount = selectedIds.length;
-
-  function clearSelection() {
-    setSelectionMode(false);
-    setSelectedTaskIds(new Set());
-  }
-
-  function toggleSelection(taskId: string) {
-    setSelectedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  }
-
-  function openSelection() {
-    setSelectionMode(true);
-  }
-
-  function closeDialog() {
-    setActiveDialog(null);
-  }
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        event.preventDefault();
-        setSelectionMode(true);
-        setSelectedTaskIds(new Set(tasks.map((task) => task.id)));
-        return;
-      }
-
-      if (selectionMode && !activeDialog) {
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "t"
-        ) {
-          event.preventDefault();
-          setActiveDialog("reschedule");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "v"
-        ) {
-          event.preventDefault();
-          setActiveDialog("move");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "p"
-        ) {
-          event.preventDefault();
-          setActiveDialog("priority");
-          return;
-        }
-        if (event.key === "Delete" || event.key === "Backspace") {
-          event.preventDefault();
-          setActiveDialog("delete");
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
-        if (activeDialog) {
-          event.preventDefault();
-          closeDialog();
-          return;
-        }
-        if (selectionMode) {
-          event.preventDefault();
-          clearSelection();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialog, selectionMode, tasks]);
+  const selection = useTaskSelection(tasks);
 
   function renderTaskRowActions(task: Task) {
     if (task.status !== "OPEN") return null;
@@ -5797,67 +4274,12 @@ function InboxPage({
   return (
     <div
       className="space-y-6"
-      data-task-selection-mode={selectionMode ? "true" : undefined}
+      data-task-selection-mode={selection.selectionMode ? "true" : undefined}
     >
-      {showSelectionButtons || selectionMode ? (
-        <div className="flex flex-wrap items-center gap-2 px-3">
-          <button
-            type="button"
-            onClick={() => selectionMode ? clearSelection() : openSelection()}
-            className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
-              selectionMode
-                ? "border border-[#F3B7A4] bg-[#FFF5F1] text-[#B64B28] hover:bg-[#FDE9E1]"
-                : "border border-[#E1D5CA] bg-[var(--app-surface)] text-[#1E2D2F] hover:bg-[var(--app-surface-soft)]"
-            }`}
-          >
-            {selectionMode ? "Cancel selection" : "Select tasks"}
-          </button>
-          {selectionMode ? (
-            <span className="rounded-full bg-[var(--app-surface-soft)] px-3 py-2 text-sm font-semibold text-[#6D5C50]">
-              {selectedCount} selected
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
-      {selectionMode ? (
-        <section className="rounded-[24px] border border-[#E1D5CA] bg-[var(--app-surface)] p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("reschedule")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Reschedule
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("move")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Move
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("priority")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Priority
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("delete")}
-              className="rounded-full border border-[#F1C7B5] bg-[#FFF1EB] px-4 py-2 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE3D7] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Delete
-            </button>
-          </div>
-        </section>
-      ) : null}
+      <TaskSelectionToolbar
+        selection={selection}
+        showSelectionButtons={showSelectionButtons}
+      />
 
       <TaskGroupGrid>
       <TaskGroup
@@ -5871,10 +4293,7 @@ function InboxPage({
         onReparentTaskAsSubtask={onReparentTaskAsSubtask}
         onPromoteSubtask={onPromoteSubtask}
         onOpenTask={openTaskEditor}
-        selectionMode={selectionMode}
-        selectedTaskIds={selectedTaskIds}
-        onToggleSelection={toggleSelection}
-        onStartSelection={openSelection}
+        {...selection.rowProps}
         rowActions={renderTaskRowActions}
       />
 
@@ -5896,100 +4315,15 @@ function InboxPage({
       ) : null}
       </TaskGroupGrid>
 
-      {activeDialog === "reschedule" ? (
-        <RescheduleDialog
-          title="Reschedule tasks"
-          description={`Choose a new date for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          tasks={selectedTasks}
-          onClose={closeDialog}
-          onRescheduleTasks={(taskIds, dueAt) => {
-            onRescheduleTasks(taskIds, dueAt);
-            clearSelection();
-          }}
-          onPostponeTasks={(taskIds) => {
-            onPostponeTasks(taskIds);
-            clearSelection();
-          }}
-        />
-      ) : null}
-
-      {activeDialog === "move" ? (
-        <ChoiceDialog
-          title="Move tasks"
-          description={`Move ${selectedCount} selected task${selectedCount === 1 ? "" : "s"} into a project or keep them in Inbox.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            <button
-              data-dialog-autofocus="true"
-              type="button"
-              onClick={() => {
-                onMoveTasksToProject(selectedIds, null);
-                closeDialog();
-                clearSelection();
-              }}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-            >
-              Inbox
-            </button>
-            {projects.map((project) => (
-              <button
-                key={project.id}
-                type="button"
-                onClick={() => {
-                  onMoveTasksToProject(selectedIds, project.id);
-                  closeDialog();
-                  clearSelection();
-                }}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {project.name}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "priority" ? (
-        <ChoiceDialog
-          title="Change priority"
-          description={`Update the priority for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          onClose={closeDialog}
-        >
-          <div className="flex flex-wrap gap-2">
-            {(["P1", "P2", "P3", "P4"] as Priority[]).map((priority, index) => (
-              <button
-                key={priority}
-                data-dialog-autofocus={index === 0 ? "true" : undefined}
-                type="button"
-                onClick={() => {
-                  onSetTasksPriority(selectedIds, priority);
-                  closeDialog();
-                  clearSelection();
-                }}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {priority}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "delete" ? (
-        <ConfirmDialog
-          title="Delete tasks"
-          description={`Delete ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}? This syncs as tombstones.`}
-          confirmLabel="Delete tasks"
-          tone="destructive"
-          onClose={closeDialog}
-          onConfirm={() => {
-            onDeleteTasks(selectedIds);
-            closeDialog();
-            clearSelection();
-          }}
-        />
-      ) : null}
+      <TaskSelectionDialog
+        selection={selection}
+        destinations={projects}
+        onMove={onMoveTasksToProject}
+        onRescheduleTasks={onRescheduleTasks}
+        onPostponeTasks={onPostponeTasks}
+        onSetTasksPriority={onSetTasksPriority}
+        onDeleteTasks={onDeleteTasks}
+      />
     </div>
   );
 }
@@ -6053,7 +4387,7 @@ function ProjectPage({
   onOpenQuickAdd: (overrides?: Partial<QuickAddContext>) => void;
 }) {
   const navigate = useNavigate();
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const openTaskEditor = (taskId: string) =>
     onOpenQuickAdd({ editTaskId: taskId });
   const { projectId } = useParams();
@@ -6082,13 +4416,6 @@ function ProjectPage({
     mode: "reschedule" | "priority" | "deadline" | "reminders" | "move";
     taskId: string;
   } | null>(null);
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [activeDialog, setActiveDialog] = useState<
-    null | "reschedule" | "move" | "priority" | "delete"
-  >(null);
   const [projectViewOverride, setProjectViewOverride] = useState<{
     projectId: string;
     calendar: boolean;
@@ -6109,104 +4436,31 @@ function ProjectPage({
     () => (projectId ? getProjectSections(payload, projectId) : []),
     [payload, projectId],
   );
-  const visibleTaskIds = useMemo(
-    () => new Set(tasks.map((task) => task.id)),
-    [tasks],
+  const { unsectionedTasks, tasksBySection } = useMemo(
+    () => groupProjectTasks(tasks, sections),
+    [tasks, sections],
   );
-  const selectedIds = useMemo(
-    () =>
-      Array.from(selectedTaskIds).filter((taskId) =>
-        visibleTaskIds.has(taskId),
-      ),
-    [selectedTaskIds, visibleTaskIds],
-  );
-  const selectedTasks = useMemo(
-    () =>
-      selectedIds
-        .map((taskId) => tasks.find((task) => task.id === taskId) ?? null)
-        .filter((task): task is Task => task !== null),
-    [selectedIds, tasks],
-  );
-  const selectedCount = selectedIds.length;
+  const projectCalendarOpen =
+    projectViewOverride && projectViewOverride.projectId === projectId
+      ? projectViewOverride.calendar
+      : Boolean(projectId && getStoredItem(`emberlist.projectView.${projectId}`) === "calendar");
+  const selection = useTaskSelection(tasks, Boolean(project) && !projectCalendarOpen);
 
   useEffect(() => {
+    if (!project) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        event.preventDefault();
-        setSelectionMode(true);
-        setSelectedTaskIds(new Set(tasks.map((task) => task.id)));
-        return;
-      }
-
       if (
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "s"
-      ) {
-        event.preventDefault();
-        setIsAddSectionDialogOpen(true);
-        return;
-      }
-
-      if (selectionMode && !activeDialog) {
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "t"
-        ) {
-          event.preventDefault();
-          setActiveDialog("reschedule");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "v"
-        ) {
-          event.preventDefault();
-          setActiveDialog("move");
-          return;
-        }
-        if (
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          event.key.toLowerCase() === "p"
-        ) {
-          event.preventDefault();
-          setActiveDialog("priority");
-          return;
-        }
-        if (event.key === "Delete" || event.key === "Backspace") {
-          event.preventDefault();
-          setActiveDialog("delete");
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
-        if (activeDialog) {
-          event.preventDefault();
-          setActiveDialog(null);
-          return;
-        }
-        if (selectionMode) {
-          event.preventDefault();
-          setSelectionMode(false);
-          setSelectedTaskIds(new Set());
-        }
-      }
+        event.key.toLowerCase() !== "s" ||
+        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+        event.defaultPrevented || event.isComposing ||
+        isTypingTarget(event.target) || hasOpenOverlayDialog()
+      ) return;
+      event.preventDefault();
+      setIsAddSectionDialogOpen(true);
     };
-
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeDialog, selectionMode, tasks]);
+  }, [project]);
 
   if (!projectId) {
     return (
@@ -6227,14 +4481,7 @@ function ProjectPage({
   }
 
   const currentProject = project;
-  const unsectionedTasks = tasks.filter((task) => !task.sectionId);
   const projectView = currentProject.viewPreference ?? "BOARD";
-  const storedProjectCalendarOpen =
-    getStoredItem(`emberlist.projectView.${currentProject.id}`) === "calendar";
-  const projectCalendarOpen =
-    projectViewOverride?.projectId === currentProject.id
-      ? projectViewOverride.calendar
-      : storedProjectCalendarOpen;
   const projectDisplayView = projectCalendarOpen ? "CALENDAR" : projectView;
   const boardColumns = [
     ...(unsectionedTasks.length > 0 || sections.length === 0
@@ -6242,7 +4489,6 @@ function ProjectPage({
           {
             id: "__loose__",
             title: "No section",
-            subtitle: `${unsectionedTasks.length} task${unsectionedTasks.length === 1 ? "" : "s"}`,
             tasks: unsectionedTasks,
             sectionId: null as string | null,
           },
@@ -6251,8 +4497,7 @@ function ProjectPage({
     ...sections.map((section) => ({
       id: section.id,
       title: section.name,
-      subtitle: `${tasks.filter((task) => task.sectionId === section.id).length} task${tasks.filter((task) => task.sectionId === section.id).length === 1 ? "" : "s"}`,
-      tasks: tasks.filter((task) => task.sectionId === section.id),
+      tasks: tasksBySection.get(section.id) ?? [],
       sectionId: section.id,
     })),
   ];
@@ -6403,31 +4648,10 @@ function ProjectPage({
     );
   }
 
-  function clearSelection() {
-    setSelectionMode(false);
-    setSelectedTaskIds(new Set());
-  }
-
-  function toggleSelection(taskId: string) {
-    setSelectedTaskIds((current) => {
-      const next = new Set(current);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  }
-
-  function openSelection() {
-    setSelectionMode(true);
-  }
-
   return (
     <div
       className="space-y-6"
-      data-task-selection-mode={selectionMode ? "true" : undefined}
+      data-task-selection-mode={selection.selectionMode ? "true" : undefined}
     >
       <section className="flex flex-wrap items-center justify-between gap-3 px-1">
         <PageViewToggle
@@ -6447,25 +4671,11 @@ function ProjectPage({
           }}
         />
         <div className="flex flex-wrap justify-end gap-2">
-          {showSelectionButtons || selectionMode ? (
-            <button
-              type="button"
-              onClick={() =>
-                selectionMode ? clearSelection() : openSelection()
-              }
-              className={`rounded-full px-4 py-2 text-sm font-semibold transition ${
-                selectionMode
-                  ? "border border-[#F3B7A4] bg-[#FFF5F1] text-[#B64B28] hover:bg-[#FDE9E1]"
-                  : "border border-[#E1D5CA] bg-[var(--app-surface)] text-[#1E2D2F] hover:bg-[var(--app-surface-soft)]"
-              }`}
-            >
-              {selectionMode ? "Cancel selection" : "Select tasks"}
-            </button>
-          ) : null}
-          {selectionMode ? (
-            <span className="rounded-full bg-[var(--app-surface-soft)] px-3 py-2 text-sm font-semibold text-[#6D5C50]">
-              {selectedCount} selected
-            </span>
+          {!projectCalendarOpen ? (
+            <TaskSelectionToolbar
+              selection={selection}
+              showSelectionButtons={showSelectionButtons}
+            />
           ) : null}
           <OverflowMenu
             label="Project actions"
@@ -6497,44 +4707,6 @@ function ProjectPage({
         </div>
       </section>
 
-      {selectionMode ? (
-        <section className="rounded-[24px] border border-[#E1D5CA] bg-[var(--app-surface)] p-4 shadow-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("reschedule")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Reschedule
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("move")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Move
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("priority")}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Priority
-            </button>
-            <button
-              type="button"
-              disabled={selectedCount === 0}
-              onClick={() => setActiveDialog("delete")}
-              className="rounded-full border border-[#F1C7B5] bg-[#FFF1EB] px-4 py-2 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE3D7] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              Delete
-            </button>
-          </div>
-        </section>
-      ) : null}
 
       <section className="space-y-4">
         {projectDisplayView === "CALENDAR" ? (
@@ -6587,7 +4759,9 @@ function ProjectPage({
                     <h3 className="text-lg font-semibold text-[#1E2D2F]">
                       {column.title}
                     </h3>
-                    <p className="text-sm text-[#6D5C50]">{column.subtitle}</p>
+                    <p className="text-sm text-[#6D5C50]">
+                      {column.tasks.length} task{column.tasks.length === 1 ? "" : "s"}
+                    </p>
                   </div>
                   <button
                     onClick={() =>
@@ -6618,10 +4792,7 @@ function ProjectPage({
                   onReparentTaskAsSubtask={onReparentTaskAsSubtask}
                   onPromoteSubtask={onPromoteSubtask}
                   onOpenTask={openTaskEditor}
-                  selectionMode={selectionMode}
-                  selectedTaskIds={selectedTaskIds}
-                  onToggleSelection={toggleSelection}
-                  onStartSelection={openSelection}
+                  {...selection.rowProps}
                   rowActions={renderProjectRowActions}
                 />
                 ) : null}
@@ -6643,10 +4814,7 @@ function ProjectPage({
                 onReparentTaskAsSubtask={onReparentTaskAsSubtask}
                 onPromoteSubtask={onPromoteSubtask}
                 onOpenTask={openTaskEditor}
-                selectionMode={selectionMode}
-                selectedTaskIds={selectedTaskIds}
-                onToggleSelection={toggleSelection}
-                onStartSelection={openSelection}
+                {...selection.rowProps}
                 rowActions={renderProjectRowActions}
                 dropTargetState={{
                   active: activeListDropSectionId === "__loose__",
@@ -6670,9 +4838,7 @@ function ProjectPage({
             ) : null}
 
             {sections.map((section) => {
-              const sectionTasks = tasks.filter(
-                (task) => task.sectionId === section.id,
-              );
+              const sectionTasks = tasksBySection.get(section.id) ?? [];
               const listDropHandlers = getListDropHandlers(section.id);
               return (
                 <div
@@ -6750,10 +4916,7 @@ function ProjectPage({
                     onReparentTaskAsSubtask={onReparentTaskAsSubtask}
                     onPromoteSubtask={onPromoteSubtask}
                     onOpenTask={openTaskEditor}
-                    selectionMode={selectionMode}
-                    selectedTaskIds={selectedTaskIds}
-                    onToggleSelection={toggleSelection}
-                    onStartSelection={openSelection}
+                    {...selection.rowProps}
                     rowActions={renderProjectRowActions}
                   />
                   ) : null}
@@ -6853,100 +5016,16 @@ function ProjectPage({
         />
       ) : null}
 
-      {activeDialog === "reschedule" ? (
-        <RescheduleDialog
-          title="Reschedule tasks"
-          description={`Choose a new date for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          tasks={selectedTasks}
-          onClose={() => setActiveDialog(null)}
-          onRescheduleTasks={(taskIds, dueAt) => {
-            onRescheduleTasks(taskIds, dueAt);
-            clearSelection();
-          }}
-          onPostponeTasks={(taskIds) => {
-            onPostponeTasks(taskIds);
-            clearSelection();
-          }}
-        />
-      ) : null}
-
-      {activeDialog === "move" ? (
-        <ChoiceDialog
-          title="Move tasks"
-          description={`Move ${selectedCount} selected task${selectedCount === 1 ? "" : "s"} into a section or keep them loose.`}
-          onClose={() => setActiveDialog(null)}
-        >
-          <div className="flex flex-wrap gap-2">
-            <button
-              data-dialog-autofocus="true"
-              type="button"
-              onClick={() => {
-                onMoveTasksToSection(selectedIds, null);
-                setActiveDialog(null);
-                clearSelection();
-              }}
-              className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-            >
-              No section
-            </button>
-            {sections.map((section) => (
-              <button
-                key={section.id}
-                type="button"
-                onClick={() => {
-                  onMoveTasksToSection(selectedIds, section.id);
-                  setActiveDialog(null);
-                  clearSelection();
-                }}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {section.name}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "priority" ? (
-        <ChoiceDialog
-          title="Change priority"
-          description={`Update the priority for ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}.`}
-          onClose={() => setActiveDialog(null)}
-        >
-          <div className="flex flex-wrap gap-2">
-            {(["P1", "P2", "P3", "P4"] as Priority[]).map((priority, index) => (
-              <button
-                key={priority}
-                data-dialog-autofocus={index === 0 ? "true" : undefined}
-                type="button"
-                onClick={() => {
-                  onSetTasksPriority(selectedIds, priority);
-                  setActiveDialog(null);
-                  clearSelection();
-                }}
-                className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
-              >
-                {priority}
-              </button>
-            ))}
-          </div>
-        </ChoiceDialog>
-      ) : null}
-
-      {activeDialog === "delete" ? (
-        <ConfirmDialog
-          title="Delete tasks"
-          description={`Delete ${selectedCount} selected task${selectedCount === 1 ? "" : "s"}? This syncs as tombstones.`}
-          confirmLabel="Delete tasks"
-          tone="destructive"
-          onClose={() => setActiveDialog(null)}
-          onConfirm={() => {
-            onDeleteTasks(selectedIds);
-            setActiveDialog(null);
-            clearSelection();
-          }}
-        />
-      ) : null}
+      <TaskSelectionDialog
+        selection={selection}
+        destinations={sections}
+        moveToSection
+        onMove={onMoveTasksToSection}
+        onRescheduleTasks={onRescheduleTasks}
+        onPostponeTasks={onPostponeTasks}
+        onSetTasksPriority={onSetTasksPriority}
+        onDeleteTasks={onDeleteTasks}
+      />
     </div>
   );
 }
@@ -7603,6 +5682,7 @@ function TaskTimelineColumn({ children }: { children: ReactNode }) {
 
 function TaskGroup({
   title,
+  overdue = false,
   subtitle,
   payload,
   todayStartMs,
@@ -7615,6 +5695,8 @@ function TaskGroup({
   onOpenTask,
   collapsible = false,
   defaultCollapsed = false,
+  collapsed,
+  onCollapsedChange,
   selectionMode = false,
   selectedTaskIds,
   onToggleSelection,
@@ -7626,6 +5708,7 @@ function TaskGroup({
   hideDueDate = false,
 }: {
   title: string;
+  overdue?: boolean;
   subtitle?: string;
   payload: SyncPayload;
   todayStartMs: number;
@@ -7645,6 +5728,8 @@ function TaskGroup({
   onOpenTask: (taskId: string) => void;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
   selectionMode?: boolean;
   selectedTaskIds?: Set<string>;
   onToggleSelection?: (taskId: string) => void;
@@ -7661,8 +5746,9 @@ function TaskGroup({
   showTaskCount?: boolean;
   hideDueDate?: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  const isCollapsed = collapsible && collapsed;
+  const [localCollapsed, setLocalCollapsed] = useState(defaultCollapsed);
+  const isCollapsed = collapsible && (collapsed ?? localCollapsed);
+  const setCollapsed = onCollapsedChange ?? setLocalCollapsed;
 
   return (
     <section className="rounded-[18px] bg-transparent">
@@ -7672,14 +5758,14 @@ function TaskGroup({
         onDragLeave={dropTargetState?.onDragLeave}
         onDrop={dropTargetState?.onDrop}
       >
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-              <h3 className="text-[18px] font-semibold text-[#202020]">
+              <h3 className={`text-base font-semibold ${overdue ? "text-[#b13829]" : "text-[#312b27]"}`}>
                 {title}
               </h3>
               {showTaskCount ? (
-                <span className="text-xs font-medium text-[#8a8076]">
+                <span className="text-xs font-medium text-[#706762]">
                   {tasks.length} task{tasks.length === 1 ? "" : "s"}
                 </span>
               ) : null}
@@ -7698,7 +5784,8 @@ function TaskGroup({
             {collapsible && tasks.length > 0 ? (
               <button
                 type="button"
-                onClick={() => setCollapsed((value) => !value)}
+                aria-expanded={!isCollapsed}
+                onClick={() => setCollapsed(!isCollapsed)}
                 className="rounded-full border border-[#e7ddd4] bg-[var(--app-surface)] px-3 py-1 text-xs font-semibold text-[#6d5c50] transition hover:bg-[#fbf7f3]"
               >
                 {title.toLowerCase() === "completed today"
@@ -7865,16 +5952,18 @@ function TaskRow({
 }) {
   const completed = task.status === "COMPLETED";
   const archived = task.status === "ARCHIVED";
-  const canToggleCompletion = !archived;
+  const canToggleCompletion = !archived && !selectionMode;
   const canDrag = !selectionMode && task.status === "OPEN";
   const canAcceptSubtaskDrop =
     task.status === "OPEN" && task.parentTaskId === null;
   const overdue = Boolean(
     task.dueAt && task.status === "OPEN" && task.dueAt < todayStartMs,
   );
-  const locationLabel = getTaskLocationLabel(payload, task);
-  const dueLabel = task.dueAt ? formatTaskDate(task.dueAt, task.allDay) : null;
-  const showDueDate = Boolean(dueLabel && !hideDueDate);
+  const locationLabel = useContext(TaskRowIndexContext).locationLabel(task);
+  const dueLabel = task.dueAt === null ? null
+    : !hideDueDate ? formatTaskDate(task.dueAt, task.allDay)
+    : task.allDay ? null : formatClock(task.dueAt);
+  const showDueDate = dueLabel !== null;
   const showMetadata = Boolean(
     depth > 0 ||
       hasVisibleSubtasks ||
@@ -7898,7 +5987,7 @@ function TaskRow({
     }
   }
 
-  function revealTouchActions() {
+  function revealTouchActions(fromLongPress = false) {
     if (!rowActions) return;
     if (!selectionMode) {
       onStartSelection?.();
@@ -7907,7 +5996,7 @@ function TaskRow({
       onToggleSelection?.(task.id);
     }
     setIsTouchActionsVisible(true);
-    suppressNextClickRef.current = true;
+    suppressNextClickRef.current = fromLongPress;
   }
 
   function handleTouchStart(event: ReactTouchEvent<HTMLDivElement>) {
@@ -7922,7 +6011,7 @@ function TaskRow({
     }
     clearLongPressTimer();
     longPressTimerRef.current = window.setTimeout(() => {
-      revealTouchActions();
+      revealTouchActions(true);
       longPressTimerRef.current = null;
     }, 425);
   }
@@ -8041,6 +6130,7 @@ function TaskRow({
       onTouchCancel={handleTouchEnd}
       onTouchMove={handleTouchEnd}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || event.nativeEvent.isComposing) return;
         const lowerKey = event.key.toLowerCase();
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -8118,7 +6208,7 @@ function TaskRow({
           onPromoteSubtask(task.id);
         }
       }}
-      className={`group/task-row relative flex items-start gap-2 border-b border-[#f1eeeb] px-2 py-2.5 text-left transition last:border-b-0 md:gap-3 md:px-4 ${
+      className={`group/task-row relative flex cursor-pointer items-start gap-2 border-b border-[#eeeae6] px-2 py-3.5 first:rounded-t-[14px] last:rounded-b-[14px] text-left transition last:border-b-0 md:gap-3 md:px-4 ${
         dropIntent === "subtask"
           ? "bg-[#FFF6F0] ring-1 ring-inset ring-[#EE6A3C]"
           : selected
@@ -8146,6 +6236,7 @@ function TaskRow({
           }}
           onTouchEnd={handleTouchHandleActivate}
           aria-label={`Drag ${task.title}`}
+          title="Drag to reorder or tap for actions"
           className="mt-0.5 flex h-4 w-4 shrink-0 cursor-grab items-center justify-center rounded-full text-[#9F7B63] opacity-100 transition hover:bg-[var(--app-surface-soft)] active:cursor-grabbing md:h-5 md:w-5 md:opacity-0 md:group-hover/task-row:opacity-100 md:group-focus-within/task-row:opacity-100"
         >
           <GripVertical size={14} />
@@ -8164,44 +6255,46 @@ function TaskRow({
           aria-label={
             selected ? `Deselect ${task.title}` : `Select ${task.title}`
           }
-          className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition ${
+          aria-pressed={selected}
+          className={`relative mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition before:absolute before:-inset-2 ${
             selected
-              ? "border-[#EE6A3C] bg-[#EE6A3C] text-white"
+              ? "border-[#bd412c] bg-[#bd412c] text-white"
               : "border-[#D8C9BC] bg-[var(--app-surface)] text-transparent"
           }`}
         >
           <Check size={12} />
         </button>
-      ) : null}
-      <button
-        type="button"
-        onClick={(event) => {
-          event.stopPropagation();
-          if (!canToggleCompletion) return;
-          onToggleTask(task.id);
-        }}
-        disabled={!canToggleCompletion}
-        aria-label={
-          archived ? `${task.title} is archived` : `Complete ${task.title}`
-        }
-        className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition ${
-          completed
-            ? "border-[#dc4c3e] bg-[#dc4c3e] text-white"
-            : archived
-              ? "border-[#D8C9BC] bg-[var(--app-surface-soft)] text-transparent"
-            : `${priorityCircleClasses(task.priority)} bg-[var(--app-surface)] text-transparent`
-        } ${canToggleCompletion ? "" : "cursor-not-allowed opacity-70"}`}
-      >
-        <Check size={12} />
-      </button>
+      ) : (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            if (!canToggleCompletion) return;
+            onToggleTask(task.id);
+          }}
+          disabled={!canToggleCompletion}
+          aria-label={
+            archived ? `${task.title} is archived` : `${completed ? "Reopen" : "Complete"} ${task.title}`
+          }
+          className={`relative mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 transition before:absolute before:-inset-2 ${
+            completed
+              ? "border-[#dc4c3e] bg-[#dc4c3e] text-white"
+              : archived
+                ? "border-[#D8C9BC] bg-[var(--app-surface-soft)] text-transparent"
+              : `${priorityCircleClasses(task.priority)} bg-white text-transparent`
+          } ${canToggleCompletion ? "" : "cursor-not-allowed opacity-70"}`}
+        >
+          <Check size={12} />
+        </button>
+      )}
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <p
-            className={`min-w-0 text-[15px] leading-5 ${completed ? "text-[#9a928c] line-through" : "text-[#202020]"}`}
+            className={`min-w-0 text-[15px] font-medium leading-6 [overflow-wrap:anywhere] ${completed ? "text-[#766f69] line-through" : "text-[#202020]"}`}
           >
             {task.title}
           </p>
-          <span className="inline-flex shrink-0 items-center rounded-full border border-[#E6D8CC] bg-[#F6EFE9] px-2 py-0.5 text-[11px] font-semibold leading-4 text-[#6D4A35]">
+          <span title={locationLabel} className="max-w-full truncate rounded-md bg-[#f4f1ed] px-2 py-0.5 text-xs leading-4 text-[#62594f] sm:max-w-56">
             {locationLabel}
           </span>
           {task.recurringRule ? (
@@ -8216,7 +6309,7 @@ function TaskRow({
         </div>
         {task.description ? (
           <p
-            className={`mt-1 text-sm leading-5 ${completed ? "text-[#a39a93]" : "text-[#6d665e]"}`}
+            className={`mt-1 text-sm leading-5 [overflow-wrap:anywhere] ${completed ? "text-[#a39a93]" : "text-[#6d665e]"}`}
           >
             {task.description}
           </p>
@@ -8237,9 +6330,9 @@ function TaskRow({
             ) : null}
             {showDueDate ? (
               <span
-                className={`inline-flex items-center gap-1 ${overdue ? "text-[#d1453b]" : "text-[#8a8076]"}`}
+                className={`inline-flex items-center gap-1 ${overdue ? "text-[#b13829]" : "text-[#526b65]"}`}
               >
-                <Calendar size={11} />
+                {hideDueDate ? <Clock3 size={13} /> : <Calendar size={13} />}
                 <span>{dueLabel}</span>
               </span>
             ) : null}
@@ -8261,12 +6354,9 @@ function TaskRow({
           <ListTodo size={13} />
         </button>
       ) : null}
-      {showMobileRowActions ? (
-        <div className="mt-0.5 flex shrink-0 items-center gap-1.5 md:hidden">
-          {rowActions ? rowActions(task) : null}
-        </div>
-      ) : null}
-      <div className="pointer-events-none absolute right-2 top-1/2 z-10 hidden -translate-y-1/2 items-center justify-end gap-1.5 text-right text-xs text-[#8a8076] opacity-0 transition group-hover/task-row:pointer-events-auto group-hover/task-row:opacity-100 group-focus-within/task-row:pointer-events-auto group-focus-within/task-row:opacity-100 md:flex">
+      <div
+        className={`${showMobileRowActions ? "flex" : "hidden"} shrink-0 items-center justify-end gap-1.5 text-right text-xs text-[#8a8076] empty:hidden md:pointer-events-none md:absolute md:right-2 md:top-1/2 md:z-10 md:flex md:-translate-y-1/2 md:rounded-full md:bg-[var(--app-surface-soft)] md:p-1 md:opacity-0 md:transition md:group-hover/task-row:pointer-events-auto md:group-hover/task-row:opacity-100 md:group-focus-within/task-row:pointer-events-auto md:group-focus-within/task-row:opacity-100`}
+      >
         {task.parentTaskId ? (
           <button
             type="button"
@@ -8276,14 +6366,14 @@ function TaskRow({
             }}
             aria-label={`Convert ${task.title} to task`}
             title="Convert to task"
-            className="inline-flex items-center gap-1 rounded-full border border-[#E1D5CA] bg-[var(--app-surface)] px-2 py-1 font-semibold text-[#6D4A35] transition hover:bg-[var(--app-surface-soft)]"
+            className="hidden items-center gap-1 rounded-full md:inline-flex border border-[#E1D5CA] bg-[var(--app-surface)] px-2 py-1 font-semibold text-[#6D4A35] transition hover:bg-[var(--app-surface-soft)]"
           >
             <ListTodo size={12} />
             <span>Convert to task</span>
           </button>
         ) : null}
         {rowActions ? (
-          <div className="flex flex-wrap justify-end gap-1.5">
+          <div className="flex flex-col justify-end gap-1.5 sm:flex-row">
             {rowActions(task)}
           </div>
         ) : null}
@@ -8316,6 +6406,119 @@ function TaskHierarchyGutter({ depth }: { depth: number }) {
       })}
     </div>
   );
+}
+
+function TaskSelectionDialog({
+  selection,
+  destinations,
+  moveToSection = false,
+  onMove,
+  onRescheduleTasks,
+  onPostponeTasks,
+  onSetTasksPriority,
+  onDeleteTasks,
+}: {
+  selection: TaskSelection;
+  destinations: Array<{ id: string; name: string }>;
+  moveToSection?: boolean;
+  onMove: (taskIds: string[], destinationId: string | null) => void;
+  onRescheduleTasks: (taskIds: string[], dueAt: number | null) => void;
+  onPostponeTasks: (taskIds: string[]) => void;
+  onSetTasksPriority: (taskIds: string[], priority: Priority) => void;
+  onDeleteTasks: (taskIds: string[]) => void;
+}) {
+  const { activeDialog, closeDialog, clearSelection, selectedCount, selectedIds, selectedTasks } = selection;
+  if (!activeDialog) return null;
+
+  const label = `${selectedCount} selected task${selectedCount === 1 ? "" : "s"}`;
+  const choiceClasses =
+    "rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-2 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]";
+
+  switch (activeDialog) {
+    case "reschedule":
+      return (
+        <RescheduleDialog
+          title="Reschedule tasks"
+          description={`Choose a new date for ${label}.`}
+          tasks={selectedTasks}
+          onClose={closeDialog}
+          onRescheduleTasks={(taskIds, dueAt) => {
+            onRescheduleTasks(taskIds, dueAt);
+            clearSelection();
+          }}
+          onPostponeTasks={(taskIds) => {
+            onPostponeTasks(taskIds);
+            clearSelection();
+          }}
+        />
+      );
+    case "move":
+      return (
+        <ChoiceDialog
+          title="Move tasks"
+          description={`Choose a destination for ${label}.`}
+          onClose={closeDialog}
+        >
+          <div className="flex flex-wrap gap-2">
+            {[{ id: null, name: moveToSection ? "No section" : "Inbox" }, ...destinations].map(
+              (destination) => (
+                <button
+                  key={destination.id ?? "default"}
+                  data-dialog-autofocus={destination.id === null ? "true" : undefined}
+                  type="button"
+                  onClick={() => {
+                    onMove(selectedIds, destination.id);
+                    clearSelection();
+                  }}
+                  className={choiceClasses}
+                >
+                  {destination.name}
+                </button>
+              ),
+            )}
+          </div>
+        </ChoiceDialog>
+      );
+    case "priority":
+      return (
+        <ChoiceDialog
+          title="Change priority"
+          description={`Update the priority for ${label}.`}
+          onClose={closeDialog}
+        >
+          <div className="flex flex-wrap gap-2">
+            {(["P1", "P2", "P3", "P4"] as const).map((priority) => (
+              <button
+                key={priority}
+                data-dialog-autofocus={priority === "P1" ? "true" : undefined}
+                type="button"
+                onClick={() => {
+                  onSetTasksPriority(selectedIds, priority);
+                  clearSelection();
+                }}
+                className={choiceClasses}
+              >
+                {priority}
+              </button>
+            ))}
+          </div>
+        </ChoiceDialog>
+      );
+    case "delete":
+      return (
+        <ConfirmDialog
+          title="Delete tasks"
+          description={`Delete ${label}? This will also remove them from your other devices when they sync.`}
+          confirmLabel="Delete tasks"
+          tone="destructive"
+          onClose={closeDialog}
+          onConfirm={() => {
+            onDeleteTasks(selectedIds);
+            clearSelection();
+          }}
+        />
+      );
+  }
 }
 
 function ChoiceDialog({
@@ -8491,7 +6694,7 @@ function QuickAddDialog({
     >,
   ) => void;
 }) {
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const editTask = useMemo(
     () => (context.editTaskId ? getTaskById(payload, context.editTaskId) : null),
     [context.editTaskId, payload],
@@ -9863,7 +8066,7 @@ function RescheduleDialog({
   onRescheduleTasks: (taskIds: string[], dueAt: number | null) => void;
   onPostponeTasks: (taskIds: string[]) => void;
 }) {
-  const todayStartMs = useTodayStartMs();
+  const todayStartMs = useContext(TodayStartContext);
   const weekStartsOn = getGlobalWebDisplayPreferences().weekStartsOn;
   const [visibleMonthStart, setVisibleMonthStart] = useState(() =>
     startOfMonth(new Date(tasks[0]?.dueAt ?? todayStartMs)),
@@ -10271,6 +8474,7 @@ function OverflowMenu({
       </button>
       {isOpen ? (
         <div
+          data-overlay-dialog="true"
           className={`absolute z-20 max-h-[min(320px,calc(100vh-32px))] min-w-[220px] max-w-[min(280px,calc(100vw-24px))] overflow-y-auto rounded-[18px] border border-[#E1D5CA] bg-[var(--app-surface)] p-1.5 shadow-xl ${
             horizontalAlign === "right" ? "right-0" : "left-0"
           } ${openDirection === "up" ? "bottom-full mb-2" : "top-full mt-2"}`}
@@ -10353,20 +8557,15 @@ function TaskRowActions({
     actionState?.mode === "reminders" && actionState.taskId === task.id;
   const isMoveOpen =
     actionState?.mode === "move" && actionState.taskId === task.id;
-  const taskReminderDrafts = useMemo(
-    () => getTaskReminderDrafts(payload, task.id),
-    [payload, task.id],
-  );
-  const activeProjects = useMemo(() => getActiveProjects(payload), [payload]);
-  const taskProject = useMemo(
-    () =>
-      task.projectId ? (getProjectById(payload, task.projectId) ?? null) : null,
-    [payload, task.projectId],
-  );
-  const taskProjectSections = useMemo(
-    () => (task.projectId ? getProjectSections(payload, task.projectId) : []),
-    [payload, task.projectId],
-  );
+  const hasReminders = useContext(TaskRowIndexContext).hasReminders(task.id);
+  const activeProjects = isMoveOpen ? getActiveProjects(payload) : [];
+  const taskProject = isMoveOpen && task.projectId
+    ? getProjectById(payload, task.projectId)
+    : null;
+  const taskProjectSections = taskProject
+    ? getProjectSections(payload, taskProject.id)
+    : [];
+
   function stopRowActionEvent(event: ReactMouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     event.stopPropagation();
@@ -10458,9 +8657,7 @@ function TaskRowActions({
               onSetActionState({ mode: "deadline", taskId: task.id }),
           },
           {
-            label: taskReminderDrafts.length
-              ? "Change reminders"
-              : "Add reminders",
+            label: hasReminders ? "Change reminders" : "Add reminders",
             onSelect: () =>
               onSetActionState({ mode: "reminders", taskId: task.id }),
           },
@@ -10541,7 +8738,7 @@ function TaskRowActions({
       {isRemindersOpen ? (
         <TaskRemindersDialog
           task={task}
-          initialReminders={taskReminderDrafts}
+          initialReminders={getTaskReminderDrafts(payload, task.id)}
           payload={payload}
           onSaveTask={onSaveTask}
           onClose={() => onSetActionState(null)}
@@ -10913,12 +9110,14 @@ function CloudConnectDialog({
 }
 
 function ProjectSwitcherDialog({
-  payload,
+  projects,
+  counts,
   onClose,
   onOpenProject,
   onCreateProject,
 }: {
-  payload: SyncPayload;
+  projects: Project[];
+  counts: ReturnType<typeof getNavigationCounts>;
   onClose: () => void;
   onOpenProject: (projectId: string) => void;
   onCreateProject: (name: string) => Promise<string | null>;
@@ -10927,7 +9126,6 @@ function ProjectSwitcherDialog({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const projects = useMemo(() => getActiveProjects(payload), [payload]);
   const filteredProjects = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     if (!normalizedQuery) return projects;
@@ -11060,7 +9258,7 @@ function ProjectSwitcherDialog({
             >
               <span className="font-semibold">{project.name}</span>
               <span className="text-xs text-[#6D5C50]">
-                {getProjectTasks(payload, project.id).length} active
+                {counts.projects.get(project.id) ?? 0} active
               </span>
             </button>
           ))}
@@ -11467,7 +9665,7 @@ function RailLink({
       className={({ isActive }) =>
         `flex items-center rounded-[10px] px-3 py-2 text-sm transition ${
           isActive
-            ? "bg-[#fff1ed] text-[#dc4c3e]"
+            ? "bg-[#fbe3d8] font-semibold text-[#a93120]"
             : "text-[#4f4a45] hover:bg-[#f7f3ef]"
         } ${compact ? "py-1.5" : ""} ${collapsed ? "h-10 justify-center px-0 py-0" : "gap-3"}`
       }
@@ -11480,7 +9678,7 @@ function RailLink({
       />
       <span className={`truncate ${collapsed ? "hidden" : ""}`}>{label}</span>
       {typeof count === "number" && !collapsed ? (
-        <span className="ml-auto text-xs text-[#9a928a]">{count}</span>
+        <span className="ml-auto text-xs tabular-nums text-[#716761]">{count}</span>
       ) : null}
     </NavLink>
   );
@@ -11500,7 +9698,7 @@ function BottomLink({
       to={to}
       className={({ isActive }) =>
         `flex flex-col items-center justify-center gap-1 rounded-[18px] px-2 py-2 text-[11px] font-semibold transition ${
-          isActive ? "bg-[var(--app-surface)] text-[#EE6A3C]" : "text-[#7A675A]"
+          isActive ? "bg-[#fbe3d8] text-[#a93120]" : "text-[#695d56]"
         }`
       }
     >
@@ -11544,14 +9742,14 @@ function bannerClasses(tone: Banner["tone"]): string {
 function priorityCircleClasses(priority: Priority): string {
   switch (priority) {
     case "P1":
-      return "border-[#d1453b] text-[#d1453b] hover:border-[#d1453b]";
+      return "border-[#d1453b] hover:text-[#d1453b] hover:border-[#d1453b]";
     case "P2":
-      return "border-[#d97706] text-[#d97706] hover:border-[#d97706]";
+      return "border-[#d97706] hover:text-[#d97706] hover:border-[#d97706]";
     case "P3":
-      return "border-[#2563eb] text-[#2563eb] hover:border-[#2563eb]";
+      return "border-[#2563eb] hover:text-[#2563eb] hover:border-[#2563eb]";
     case "P4":
     default:
-      return "border-[#c9c3bd] text-[#c9c3bd] hover:border-[#a79f97]";
+      return "border-[#c9c3bd] hover:text-[#c9c3bd] hover:border-[#a79f97]";
   }
 }
 
@@ -11664,42 +9862,6 @@ function getCloudStatus({
       "Cloud sync is configured. The first sync in this browser session will prompt for Google sign-in if needed.",
     tone: "muted",
   };
-}
-
-function useTodayStartMs(): number {
-  const [todayStartMs, setTodayStartMs] = useState(() =>
-    startOfDay(Date.now()).getTime(),
-  );
-
-  useEffect(() => {
-    const now = Date.now();
-    const nextMidnightMs = startOfDay(addDays(now, 1)).getTime();
-    const timer = window.setTimeout(
-      () => {
-        setTodayStartMs(startOfDay(Date.now()).getTime());
-      },
-      Math.max(nextMidnightMs - now + 1000, 1000),
-    );
-    return () => window.clearTimeout(timer);
-  }, [todayStartMs]);
-
-  return todayStartMs;
-}
-
-function getTaskLocationLabel(payload: SyncPayload, task: Task): string {
-  if (!task.projectId) return "Inbox";
-  const project = payload.projects.find(
-    (projectItem) =>
-      projectItem.id === task.projectId && !projectItem.deletedAt,
-  );
-  const section = task.sectionId
-    ? payload.sections.find(
-        (sectionItem) =>
-          sectionItem.id === task.sectionId && !sectionItem.deletedAt,
-      )
-    : null;
-  if (!project) return "Inbox";
-  return section ? `${project.name} / ${section.name}` : project.name;
 }
 
 function getTaskWorkspacePath(
@@ -12019,20 +10181,6 @@ function renderRecurrenceLabel(rule: string): string {
   return interval <= 1 ? `Every ${label}` : `Every ${interval} ${label}s`;
 }
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const input = target.closest(
-    'input, textarea, select, [contenteditable="true"]',
-  );
-  return input !== null;
-}
-
-function hasOpenOverlayDialog(): boolean {
-  if (typeof document === "undefined") return false;
-  return document.querySelector('[data-overlay-dialog="true"]') !== null;
-}
-
 function hasFocusedTaskRow(): boolean {
   if (typeof document === "undefined") return false;
   const activeElement = document.activeElement;
@@ -12200,16 +10348,6 @@ function formatTaskDate(timestamp: number, allDay: boolean): string {
   return allDay
     ? format(timestamp, "MMM d")
     : `${format(timestamp, "MMM d")} · ${formatClock(timestamp)}`;
-  if (isToday(timestamp)) {
-    return allDay ? "Today" : `Today · ${format(timestamp, "p")}`;
-  }
-  if (isTomorrow(timestamp)) {
-    return allDay ? "Tomorrow" : `Tomorrow · ${format(timestamp, "p")}`;
-  }
-  if (isYesterday(timestamp)) {
-    return allDay ? "Yesterday" : `Yesterday · ${format(timestamp, "p")}`;
-  }
-  return allDay ? format(timestamp, "MMM d") : format(timestamp, "MMM d · p");
 }
 
 function formatDateTime(timestamp: number): string {

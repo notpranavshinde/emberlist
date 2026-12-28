@@ -37,12 +37,10 @@ fun InboxScreen(padding: PaddingValues, navController: NavHostController) {
     val parentItems by viewModel.tasks.collectAsState()
     val subtaskItems by viewModel.subtasks.collectAsState()
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
-    val tasks = flattenTaskItemsWithSubtasks(
-        parents = parentItems,
-        subtasks = subtaskItems,
-        expandedState = expanded,
-        defaultExpanded = false
-    )
+    val subtaskIndex = remember(subtaskItems) { SubtaskIndex(subtaskItems) }
+    val tasks = remember(parentItems, subtaskIndex, expanded.toMap()) {
+        subtaskIndex.flatten(parentItems, expanded)
+    }
     val dragState = remember { DragToSubtaskState() }
     val context = LocalContext.current
     val zone = ZoneId.systemDefault()

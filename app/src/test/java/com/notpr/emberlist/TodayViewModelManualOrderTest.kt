@@ -8,10 +8,12 @@ import com.notpr.emberlist.data.model.TaskStatus
 import com.notpr.emberlist.reminders.ReminderScheduler
 import com.notpr.emberlist.ui.UndoController
 import com.notpr.emberlist.ui.screens.TodayViewModel
+import com.notpr.emberlist.ui.screens.TodayWindow
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -46,7 +48,7 @@ class TodayViewModelManualOrderTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repository = FakeTaskRepository()
         val scheduler = ReminderScheduler(context, repository)
-        val viewModel = TodayViewModel(repository, UndoController(), scheduler)
+        val viewModel = TodayViewModel(repository, UndoController(), scheduler, flowOf(TodayWindow.current()))
         val zone = ZoneId.systemDefault()
         val dueAt = LocalDate.now(zone).atStartOfDay(zone).plusHours(9).toInstant().toEpochMilli()
         val now = System.currentTimeMillis()

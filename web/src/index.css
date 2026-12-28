@@ -76,3 +76,48 @@ select,
 textarea {
   font: inherit;
 }
+
+.workspace {
+  --app-shell-bg: #fff;
+  --app-shell-bg-sidebar: #faf7f3;
+  --app-shell-border: #eae4dd;
+  --app-surface: #fff;
+  --app-surface-soft: #faf7f4;
+  --app-surface-muted: #f4eee9;
+}
+
+.workspace, body:has(.workspace) [data-overlay-dialog] {
+  font-family: system-ui, "Segoe UI", sans-serif;
+  font-weight: 400;
+}
+
+.workspace:has([data-task-selection-mode]) [data-quick-add-fab] {
+  display: none;
+}
+
+.workspace button:enabled:not([draggable]) {
+  cursor: pointer;
+}
+
+.workspace :is(button, a):focus-visible {
+  outline: 2px solid #a34124;
+  outline-offset: 2px;
+}
+
+.today-heading {
+  padding-block: 1rem;
+}
+
+@media (min-width: 1024px) {
+  .today-heading {
+    padding-block: 1.75rem;
+    background: url("/daybreak.svg") right bottom / min(52%, 440px) auto no-repeat;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace *, .workspace *::before, .workspace *::after {
+    transition-duration: 0s;
+    animation-duration: 0s;
+  }
+}

@@ -6,8 +6,6 @@ import com.notpr.emberlist.data.TaskRepository
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
 import com.notpr.emberlist.data.model.Priority
-import com.notpr.emberlist.ui.endOfTodayMillis
-import com.notpr.emberlist.ui.startOfTodayMillis
 import com.notpr.emberlist.domain.completeTaskAndSubtasks
 import com.notpr.emberlist.domain.deleteTaskWithLog
 import com.notpr.emberlist.domain.logTaskActivity
@@ -18,6 +16,7 @@ import com.notpr.emberlist.ui.components.TaskListItem
 import com.notpr.emberlist.ui.UndoEvent
 import com.notpr.emberlist.ui.UndoController
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -26,6 +25,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -34,75 +34,65 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 
-class TodayViewModel(
+@OptIn(ExperimentalCoroutinesApi::class)
+class TodayViewModel internal constructor(
     private val repository: TaskRepository,
     private val undoController: UndoController,
-    private val reminderScheduler: ReminderScheduler
+    private val reminderScheduler: ReminderScheduler,
+    dayUpdates: Flow<TodayWindow>
 ) : ViewModel() {
-    val tasks: StateFlow<List<TaskListItem>> = combine(
-        repository.observeToday(endOfTodayMillis()),
-        repository.observeProjects(),
-        repository.observeAllSections()
-    ) { tasks, projects, sections ->
-        val projectById = projects.associateBy { it.id }
-        val sectionById = sections.associateBy { it.id }
-        val startOfToday = startOfTodayMillis()
-        tasks.map { task ->
-            val isOverdue = task.dueAt?.let { it < startOfToday } ?: false
-            buildTaskListItem(
-                task = task,
-                projectById = projectById,
-                sectionById = sectionById,
-                isOverdue = isOverdue
-            )
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    private val whileVisible = SharingStarted.WhileSubscribed(5_000)
+    internal val day = dayUpdates
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), TodayWindow.current())
 
-    val projects = repository.observeProjects()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    private val projectUpdates = repository.observeProjects()
+        .distinctUntilChanged()
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(), replay = 1)
 
+    val projects = projectUpdates.stateIn(viewModelScope, whileVisible, emptyList())
     val workspaceTaskCount = repository.observeWorkspaceTaskCount()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+        .stateIn(viewModelScope, whileVisible, 0)
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val subtaskEntities = tasks
-        .map { list -> list.map { it.task.id } }
+    private val projectIndex = projectUpdates.map { projects -> projects.associateBy { it.id } }
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(), replay = 1)
+    private val sectionIndex = repository.observeAllSections()
+        .distinctUntilChanged()
+        .map { sections -> sections.associateBy { it.id } }
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(), replay = 1)
+
+    private fun Flow<List<TaskEntity>>.asListItems(overdueBefore: Long? = null) =
+        combine(distinctUntilChanged(), projectIndex, sectionIndex) { entities, projects, sections ->
+            entities.map { task ->
+                buildTaskListItem(
+                    task = task,
+                    projectById = projects,
+                    sectionById = sections,
+                    isOverdue = overdueBefore != null && task.dueAt != null && task.dueAt < overdueBefore
+                )
+            }
+        }
+
+    val tasks: StateFlow<List<TaskListItem>?> = day
+        .flatMapLatest { window ->
+            repository.observeToday(window.endInclusive).asListItems(overdueBefore = window.start)
+        }
+        .stateIn(viewModelScope, whileVisible, null)
+
+    val subtasks: StateFlow<List<TaskListItem>> = tasks
+        .map { list -> list.orEmpty().map { it.task.id } }
         .distinctUntilChanged()
         .flatMapLatest { ids ->
             if (ids.isEmpty()) flowOf(emptyList()) else repository.observeSubtasksForParents(ids)
         }
+        .asListItems()
+        .stateIn(viewModelScope, whileVisible, emptyList())
 
-    val subtasks: StateFlow<List<TaskListItem>> = combine(
-        subtaskEntities,
-        repository.observeProjects(),
-        repository.observeAllSections()
-    ) { subtaskEntities, projects, sections ->
-        val projectById = projects.associateBy { it.id }
-        val sectionById = sections.associateBy { it.id }
-        subtaskEntities.map { task ->
-            buildTaskListItem(
-                task = task,
-                projectById = projectById,
-                sectionById = sectionById
-            )
+    val completedToday: StateFlow<List<TaskListItem>> = day
+        .flatMapLatest { window ->
+            repository.observeCompletedToday(window.start, window.endInclusive)
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val completedToday: StateFlow<List<TaskListItem>> = combine(
-        repository.observeCompletedToday(startOfTodayMillis(), endOfTodayMillis()),
-        repository.observeProjects(),
-        repository.observeAllSections()
-    ) { tasks, projects, sections ->
-        val projectById = projects.associateBy { it.id }
-        val sectionById = sections.associateBy { it.id }
-        tasks.map { task ->
-            buildTaskListItem(
-                task = task,
-                projectById = projectById,
-                sectionById = sectionById
-            )
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .asListItems()
+        .stateIn(viewModelScope, whileVisible, emptyList())
 
     fun toggleComplete(task: TaskEntity) {
         viewModelScope.launch {
@@ -175,11 +165,10 @@ class TodayViewModel(
     fun rescheduleOverdueToDate(date: LocalDate) {
         viewModelScope.launch {
             val zone = ZoneId.systemDefault()
-            val startOfToday = startOfTodayMillis(zone)
-            val endOfToday = endOfTodayMillis(zone)
-            val overdue = repository.observeToday(endOfToday)
+            val window = TodayWindow.current(zone)
+            val overdue = repository.observeToday(window.endInclusive)
                 .first()
-                .filter { it.dueAt != null && it.dueAt < startOfToday }
+                .filter { it.dueAt != null && it.dueAt < window.start }
             val before = overdue.map { it.copy() }
             overdue.forEach { task ->
                 val time = if (!task.allDay) {
@@ -207,9 +196,8 @@ class TodayViewModel(
         if (taskIds.isEmpty()) return
         viewModelScope.launch {
             val zone = ZoneId.systemDefault()
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
+            val before = taskIds.mapNotNull { repository.getTask(it) }
+            before.forEach { task ->
                 val time = if (!task.allDay && task.dueAt != null) {
                     Instant.ofEpochMilli(task.dueAt).atZone(zone).toLocalTime()
                 } else {
@@ -261,9 +249,8 @@ class TodayViewModel(
     fun deleteTasks(taskIds: List<String>) {
         if (taskIds.isEmpty()) return
         viewModelScope.launch {
-            val tasks = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = tasks.firstOrNull { it.id == id } ?: return@forEach
+            val tasks = taskIds.mapNotNull { repository.getTask(it) }
+            tasks.forEach { task ->
                 deleteTaskWithLog(repository, task)
             }
             undoController.post(
@@ -280,9 +267,8 @@ class TodayViewModel(
     fun moveTasksToProject(taskIds: List<String>, projectId: String?) {
         if (taskIds.isEmpty()) return
         viewModelScope.launch {
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
+            val before = taskIds.mapNotNull { repository.getTask(it) }
+            before.forEach { task ->
                 val updated = task.copy(projectId = projectId, sectionId = null, updatedAt = System.currentTimeMillis())
                 repository.upsertTask(updated)
                 logTaskActivity(repository, ActivityType.UPDATED, updated, task)
@@ -301,9 +287,8 @@ class TodayViewModel(
     fun setPriorityForTasks(taskIds: List<String>, priority: Priority) {
         if (taskIds.isEmpty()) return
         viewModelScope.launch {
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
+            val before = taskIds.mapNotNull { repository.getTask(it) }
+            before.forEach { task ->
                 val updated = task.copy(priority = priority, updatedAt = System.currentTimeMillis())
                 repository.upsertTask(updated)
                 logTaskActivity(repository, ActivityType.UPDATED, updated, task)
@@ -321,12 +306,12 @@ class TodayViewModel(
         if (taskIdsInOrder.isEmpty()) return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val startOfToday = startOfTodayMillis()
-            val todayTasks = repository.observeToday(endOfTodayMillis()).first()
+            val window = TodayWindow.current()
+            val todayTasks = repository.observeToday(window.endInclusive).first()
                 .filter { it.parentTaskId == null }
                 .filter { task ->
                     val dueAt = task.dueAt ?: return@filter false
-                    dueAt >= startOfToday
+                    dueAt >= window.start
                 }
             val tasksById = todayTasks.associateBy { it.id }
             val before = taskIdsInOrder.mapNotNull { tasksById[it] }

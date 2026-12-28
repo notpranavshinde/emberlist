@@ -1,10 +1,10 @@
 package com.notpr.emberlist.ui.screens
 
 import android.app.DatePickerDialog
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckCircleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
@@ -38,13 +38,14 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -54,15 +55,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
@@ -70,17 +68,17 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.notpr.emberlist.LocalAppContainer
 import com.notpr.emberlist.R
+import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.onboarding.OnboardingState
 import com.notpr.emberlist.data.onboarding.OnboardingStatus
 import com.notpr.emberlist.ui.EmberlistViewModelFactory
 import com.notpr.emberlist.ui.components.DragToSubtaskState
 import com.notpr.emberlist.ui.components.TaskListItem
-import com.notpr.emberlist.ui.components.TaskRow
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TodayScreen(
     padding: PaddingValues,
@@ -93,7 +91,8 @@ fun TodayScreen(
     val container = LocalAppContainer.current
     val viewModel: TodayViewModel = viewModel(factory = EmberlistViewModelFactory(container))
     val settingsViewModel: SettingsViewModel = viewModel(factory = EmberlistViewModelFactory(container))
-    val parentItems by viewModel.tasks.collectAsState()
+    val loadedParents by viewModel.tasks.collectAsState()
+    val parentItems = loadedParents.orEmpty()
     val subtaskItems by viewModel.subtasks.collectAsState()
     val completedItems by viewModel.completedToday.collectAsState()
     val workspaceTaskCount by viewModel.workspaceTaskCount.collectAsState()
@@ -101,7 +100,8 @@ fun TodayScreen(
     val driveWorkspace by settingsViewModel.driveWorkspace.collectAsState()
     val syncUiState by settingsViewModel.syncUiState.collectAsState()
     val syncNow = rememberSyncNow(settingsViewModel)
-    val zone = ZoneId.systemDefault()
+    val day by viewModel.day.collectAsState()
+    val zone = day.zone
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     val reorderState = remember { TodayManualReorderState() }
     val sortMode = TodaySortMode.entries.firstOrNull { it.name == settings.todaySortMode }
@@ -109,115 +109,70 @@ fun TodayScreen(
     val groupMode = TodayGroupMode.entries.firstOrNull { it.name == settings.todayGroupMode }
         ?: TodayGroupMode.NONE
     var showOrganizeDialog by remember { mutableStateOf(false) }
-    var manualTodayOrderIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    var selectionMode by remember { mutableStateOf(false) }
-    val selectedIds = remember { mutableStateOf(setOf<String>()) }
-    val sortedParents = remember(parentItems, sortMode) {
-        sortTodayItems(parentItems, sortMode)
-    }
-    val overdueParents = sortedParents.filter { it.isOverdue }
-    val todayParents = sortedParents.filterNot { it.isOverdue }
-    val manualTodayBaseIds = remember(todayParents) { todayParents.map { it.task.id } }
-    LaunchedEffect(manualTodayBaseIds, sortMode, groupMode) {
-        manualTodayOrderIds = reconcileManualOrder(manualTodayOrderIds, manualTodayBaseIds)
-    }
+    var selectedIds by remember(day) { mutableStateOf(emptySet<String>()) }
+    val selectionMode = selectedIds.isNotEmpty()
+    BackHandler(enabled = selectionMode) { selectedIds = emptySet() }
+
+    val today = remember(parentItems, sortMode) { buildTodayList(parentItems, sortMode) }
     val canManualReorder = !selectionMode &&
         sortMode == TodaySortMode.MANUAL &&
         groupMode == TodayGroupMode.NONE
-    val todayDisplayParents = remember(todayParents, manualTodayOrderIds, canManualReorder) {
-        if (canManualReorder) {
-            applyManualOrder(todayParents, manualTodayOrderIds)
-        } else {
-            todayParents
-        }
+    // Only preview the drag locally. Changes from undo, sync or a new day reset the order.
+    var manualOrder by remember(today.scheduledIds, canManualReorder) { mutableStateOf(today.scheduledIds) }
+    val groups = remember(today, groupMode, zone, manualOrder) {
+        today.groups(groupMode, zone, manualOrder)
     }
-    val overdue = flattenTaskItemsWithSubtasks(
-        parents = overdueParents,
-        subtasks = subtaskItems,
-        expandedState = expanded,
-        defaultExpanded = false
-    )
-    val todayGroups = buildTodayGroups(
-        parents = todayDisplayParents,
-        subtasks = subtaskItems,
-        expandedState = expanded,
-        groupMode = groupMode,
-        zone = zone
-    )
-    val completedToday = flattenTaskItemsWithSubtasks(
-        parents = completedItems,
-        subtasks = subtaskItems,
-        expandedState = expanded,
-        defaultExpanded = false
-    )
+    val children = remember(subtaskItems) { SubtaskIndex(subtaskItems) }
+    val expansion = expanded.toMap()
+    val overdue = remember(today.overdue, children, expansion) {
+        children.flatten(today.overdue, expansion)
+    }
+    val todayGroups = remember(groups, children, expansion) {
+        groups.map { it.copy(items = children.flatten(it.items, expansion)) }
+    }
     val dragState = remember { DragToSubtaskState() }
-    val context = LocalContext.current
-    var rescheduleTarget by remember { mutableStateOf<com.notpr.emberlist.data.model.TaskEntity?>(null) }
+    var rescheduleTarget by remember { mutableStateOf<TaskEntity?>(null) }
     var rescheduleOverdue by remember { mutableStateOf(false) }
     var rescheduleSelected by remember { mutableStateOf(false) }
     var showPriorityPicker by remember { mutableStateOf(false) }
     var showProjectPicker by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var completedExpanded by remember { mutableStateOf(false) }
+    var completedExpanded by rememberSaveable { mutableStateOf(false) }
     val projects by viewModel.projects.collectAsState()
     val onboardingActive = workspaceTaskCount == 0 &&
         onboardingState?.status == OnboardingStatus.ACTIVE
 
-    LaunchedEffect(rescheduleTarget) {
-        val task = rescheduleTarget ?: return@LaunchedEffect
-        val baseDate = task.dueAt?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() }
-            ?: LocalDate.now(zone)
-        val dialog = DatePickerDialog(
-            context,
-            { _, year, month, day ->
-                viewModel.rescheduleToDate(task, LocalDate.of(year, month + 1, day))
-                rescheduleTarget = null
-            },
-            baseDate.year,
-            baseDate.monthValue - 1,
-            baseDate.dayOfMonth
-        )
-        dialog.setOnCancelListener { rescheduleTarget = null }
-        dialog.setOnDismissListener { rescheduleTarget = null }
-        dialog.show()
+    val visibleCompleted = if (settings.showCompletedToday && completedExpanded) completedItems else emptyList()
+    if (selectionMode) {
+        LaunchedEffect(overdue, todayGroups, visibleCompleted) {
+            // A collapsed group or incoming edit must never leave a hidden bulk target.
+            selectedIds = visibleSelection(selectedIds, overdue, todayGroups, visibleCompleted)
+        }
+    } else {
+        LaunchedEffect(Unit) {
+            rescheduleSelected = false
+            showPriorityPicker = false
+            showProjectPicker = false
+            showDeleteConfirm = false
+        }
     }
 
-    LaunchedEffect(rescheduleOverdue) {
-        if (!rescheduleOverdue) return@LaunchedEffect
-        val baseDate = LocalDate.now(zone)
-        val dialog = DatePickerDialog(
-            context,
-            { _, year, month, day ->
-                viewModel.rescheduleOverdueToDate(LocalDate.of(year, month + 1, day))
-                rescheduleOverdue = false
-            },
-            baseDate.year,
-            baseDate.monthValue - 1,
-            baseDate.dayOfMonth
-        )
-        dialog.setOnCancelListener { rescheduleOverdue = false }
-        dialog.setOnDismissListener { rescheduleOverdue = false }
-        dialog.show()
+    rescheduleTarget?.let { task ->
+        val date = task.dueAt?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() } ?: day.date
+        TodayDatePicker(date, onDismiss = { rescheduleTarget = null }) {
+            viewModel.rescheduleToDate(task, it)
+        }
     }
-
-    LaunchedEffect(rescheduleSelected) {
-        if (!rescheduleSelected) return@LaunchedEffect
-        val baseDate = LocalDate.now(zone)
-        val dialog = DatePickerDialog(
-            context,
-            { _, year, month, day ->
-                viewModel.rescheduleTasksToDate(selectedIds.value.toList(), LocalDate.of(year, month + 1, day))
-                rescheduleSelected = false
-                selectionMode = false
-                selectedIds.value = emptySet()
-            },
-            baseDate.year,
-            baseDate.monthValue - 1,
-            baseDate.dayOfMonth
-        )
-        dialog.setOnCancelListener { rescheduleSelected = false }
-        dialog.setOnDismissListener { rescheduleSelected = false }
-        dialog.show()
+    if (rescheduleOverdue) {
+        TodayDatePicker(day.date, onDismiss = { rescheduleOverdue = false }) {
+            viewModel.rescheduleOverdueToDate(it)
+        }
+    }
+    if (rescheduleSelected && selectionMode) {
+        TodayDatePicker(day.date, onDismiss = { rescheduleSelected = false }) {
+            viewModel.rescheduleTasksToDate(selectedIds.toList(), it)
+            selectedIds = emptySet()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -231,232 +186,129 @@ fun TodayScreen(
                     else Modifier
                 )
         ) {
-        item(key = "today_header") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ListHorizontalPadding, vertical = ListHeaderVerticalPadding),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "Today",
-                        modifier = Modifier.testTag("today-screen-title"),
-                        style = MaterialTheme.typography.headlineSmall
-                    )
-                    Text(
-                        text = "${parentItems.size} tasks",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
-                }
-                Row {
-                    IconButton(onClick = { showOrganizeDialog = true }) {
-                        Icon(Icons.Default.Tune, contentDescription = "Sort and group")
-                    }
-                    IconButton(
-                        onClick = syncNow,
-                        enabled = driveWorkspace.isBound && !syncUiState.isSyncing
-                    ) {
-                        if (syncUiState.isSyncing) {
-                            androidx.compose.material3.CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(Icons.Default.Sync, contentDescription = "Sync now")
-                        }
-                    }
-                }
-            }
-        }
-        if (selectionMode) {
-            item(key = "bulk_actions") {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = ListHorizontalPadding, vertical = ListControlsVerticalPadding),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    item {
-                        IconButton(onClick = {
-                            selectionMode = false
-                            selectedIds.value = emptySet()
-                        }) {
-                            Icon(Icons.Default.Close, contentDescription = "Cancel")
-                        }
-                    }
-                    if (selectedIds.value.isNotEmpty()) {
-                        item {
-                            IconButton(onClick = { rescheduleSelected = true }) {
-                                Icon(Icons.Default.CalendarMonth, contentDescription = "Reschedule")
-                            }
-                        }
-                        item {
-                            IconButton(onClick = { showProjectPicker = true }) {
-                                Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Move")
-                            }
-                        }
-                        item {
-                            IconButton(onClick = { showPriorityPicker = true }) {
-                                Icon(Icons.Default.Flag, contentDescription = "Priority")
-                            }
-                        }
-                        item {
-                            IconButton(onClick = { showDeleteConfirm = true }) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Delete",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (overdue.isNotEmpty()) {
-            item(key = "overdue_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(
-                        horizontal = ListHorizontalPadding,
-                        vertical = ListSectionHeaderVerticalPadding
-                    ),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(text = "Overdue", style = MaterialTheme.typography.titleSmall)
-                    TextButton(onClick = { rescheduleOverdue = true }) {
-                        Text(text = "Reschedule overdue tasks")
-                    }
-                }
-            }
-            items(overdue, key = { it.task.id }) { item ->
-                TaskRowSelectable(
-                    item = item,
-                    selectionMode = selectionMode,
-                    selected = selectedIds.value.contains(item.task.id),
-                    onSelectToggle = { checked ->
-                        selectedIds.value = if (checked) selectedIds.value + item.task.id else selectedIds.value - item.task.id
-                    },
-                    onEnterSelection = {
-                        selectionMode = true
-                        selectedIds.value = selectedIds.value + item.task.id
-                    },
-                    onOpen = { navController.navigate("task/${item.task.id}") },
-                    onToggle = viewModel::toggleComplete,
-                    showExpand = item.hasSubtasks,
-                    expanded = item.isExpanded,
-                    onToggleExpand = {
-                        expanded[item.task.id] = !(expanded[item.task.id] ?: false)
-                    },
-                    onReschedule = { rescheduleTarget = it },
-                    onDelete = viewModel::deleteTask,
-                    dragState = if (canManualReorder) null else dragState,
-                    onDropAsSubtask = if (canManualReorder) null else viewModel::makeSubtask,
-                    reorderEnabled = false,
-                    onManualSubtask = null
+            item(key = "today_header") {
+                TodayHeader(
+                    date = day.date,
+                    openCount = loadedParents?.size,
+                    overdueCount = today.overdue.size,
+                    onOrganize = { showOrganizeDialog = true },
+                    onSync = syncNow,
+                    syncEnabled = driveWorkspace.isBound,
+                    syncing = syncUiState.isSyncing
                 )
             }
-        }
-        todayGroups.forEach { group ->
-            if (group.title != null) {
-                item(key = "today-group-${group.title}") {
-                    Text(
-                        text = group.title,
-                        modifier = Modifier.padding(horizontal = ListHorizontalPadding, vertical = ListSectionHeaderVerticalPadding),
-                        style = MaterialTheme.typography.titleSmall
+            if (selectionMode) {
+                stickyHeader(key = "bulk_actions") {
+                    TodaySelectionBar(
+                        count = selectedIds.size,
+                        onCancel = { selectedIds = emptySet() },
+                        onReschedule = { rescheduleSelected = true },
+                        onMove = { showProjectPicker = true },
+                        onPriority = { showPriorityPicker = true },
+                        onDelete = { showDeleteConfirm = true }
                     )
                 }
             }
-            items(group.items, key = { it.task.id }) { item ->
-                TaskRowSelectable(
-                    item = item,
-                    selectionMode = selectionMode,
-                    selected = selectedIds.value.contains(item.task.id),
-                    onSelectToggle = { checked ->
-                        selectedIds.value = if (checked) selectedIds.value + item.task.id else selectedIds.value - item.task.id
+
+            fun taskRows(rows: List<TaskListItem>, reorder: Boolean = false, keyPrefix: String = "open") {
+                items(
+                    rows,
+                    key = {
+                        if (it.task.parentTaskId != null) "child-${it.task.id}" else "$keyPrefix-${it.task.id}"
                     },
-                    onEnterSelection = {
-                        selectionMode = true
-                        selectedIds.value = selectedIds.value + item.task.id
-                    },
-                    onOpen = { navController.navigate("task/${item.task.id}") },
-                    onToggle = viewModel::toggleComplete,
-                    showExpand = item.hasSubtasks,
-                    expanded = item.isExpanded,
-                    onToggleExpand = {
-                        expanded[item.task.id] = !(expanded[item.task.id] ?: false)
-                    },
-                    onReschedule = { rescheduleTarget = it },
-                    onDelete = viewModel::deleteTask,
-                    dragState = if (canManualReorder) null else dragState,
-                    onDropAsSubtask = if (canManualReorder) null else viewModel::makeSubtask,
-                    reorderEnabled = canManualReorder && item.task.parentTaskId == null,
-                    reorderState = reorderState,
-                    onReorderMove = { draggedId, targetId ->
-                        manualTodayOrderIds = moveTaskId(manualTodayOrderIds, draggedId, targetId)
-                    },
-                    onReorderCommit = {
-                        viewModel.reorderTodayTasks(manualTodayOrderIds)
-                    },
-                    onManualSubtask = { draggedId, parentId ->
-                        val draggedTask = todayDisplayParents.firstOrNull { it.task.id == draggedId }?.task
-                        val parentTask = todayDisplayParents.firstOrNull { it.task.id == parentId }?.task
-                        if (draggedTask != null && parentTask != null) {
-                            viewModel.makeSubtask(draggedTask, parentTask)
-                        }
-                    }
-                )
-            }
-        }
-        if (settings.showCompletedToday && completedToday.isNotEmpty()) {
-            item(key = "completed_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = ListHorizontalPadding, vertical = ListSectionHeaderVerticalPadding)
-                        .clickable { completedExpanded = !completedExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Completed today (${completedToday.size})",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Icon(
-                        imageVector = if (completedExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = if (completedExpanded) "Collapse" else "Expand"
-                    )
-                }
-            }
-            if (completedExpanded) {
-                items(completedToday, key = { it.task.id }) { item ->
-                    TaskRowSelectable(
+                    contentType = { "task" }
+                ) { item ->
+                    val id = item.task.id
+                    TodayTaskRow(
                         item = item,
                         selectionMode = selectionMode,
-                        selected = selectedIds.value.contains(item.task.id),
-                        onSelectToggle = { checked ->
-                            selectedIds.value =
-                                if (checked) selectedIds.value + item.task.id else selectedIds.value - item.task.id
+                        selected = id in selectedIds,
+                        onSelect = {
+                            selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
                         },
-                        onEnterSelection = {
-                            selectionMode = true
-                            selectedIds.value = selectedIds.value + item.task.id
-                        },
-                        onOpen = { navController.navigate("task/${item.task.id}") },
+                        onOpen = { navController.navigate("task/$id") },
                         onToggle = viewModel::toggleComplete,
-                        showExpand = item.hasSubtasks,
-                        expanded = item.isExpanded,
-                        onToggleExpand = {
-                            expanded[item.task.id] = !(expanded[item.task.id] ?: false)
-                        },
+                        onToggleExpand = { expanded[id] = !item.isExpanded },
                         onReschedule = { rescheduleTarget = it },
                         onDelete = viewModel::deleteTask,
-                        dragState = if (canManualReorder) null else dragState,
-                        onDropAsSubtask = if (canManualReorder) null else viewModel::makeSubtask,
-                        reorderEnabled = false,
-                        onManualSubtask = null
+                        dragState = if (canManualReorder || selectionMode) null else dragState,
+                        onDropAsSubtask = viewModel::makeSubtask,
+                        reorderState = if (reorder && item.task.parentTaskId == null) reorderState else null,
+                        onReorderMove = { draggedId, targetId ->
+                            manualOrder = moveTaskId(manualOrder, draggedId, targetId)
+                        },
+                        onReorderCommit = { viewModel.reorderTodayTasks(manualOrder) },
+                        onReorderCancel = { manualOrder = today.scheduledIds },
+                        onManualSubtask = { draggedId, parentId ->
+                            val dragged = today.scheduled.firstOrNull { it.task.id == draggedId }
+                            val parent = today.scheduled.firstOrNull { it.task.id == parentId }
+                            if (dragged != null && parent != null) {
+                                viewModel.makeSubtask(dragged.task, parent.task)
+                            }
+                        }
                     )
                 }
             }
-        }
+
+            if (loadedParents != null && today.openCount == 0 && !onboardingActive) {
+                item(key = "empty_today") { TodayEmptyState() }
+            }
+            if (overdue.isNotEmpty()) {
+                item(key = "overdue_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = ListHorizontalPadding),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Overdue",
+                            modifier = Modifier.weight(1f).semantics { heading() },
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        TextButton(onClick = { rescheduleOverdue = true }, enabled = !selectionMode) {
+                            Text(text = "Reschedule all")
+                        }
+                    }
+                }
+                taskRows(overdue)
+            }
+            todayGroups.forEach { group ->
+                if (group.title != null) {
+                    item(key = "today-group-${group.key}") {
+                        Text(
+                            text = group.title,
+                            modifier = Modifier
+                                .padding(horizontal = ListHorizontalPadding, vertical = ListSectionHeaderVerticalPadding)
+                                .semantics { heading() },
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                }
+                taskRows(group.items, reorder = canManualReorder)
+            }
+            if (settings.showCompletedToday && completedItems.isNotEmpty()) {
+                item(key = "completed_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { completedExpanded = !completedExpanded }
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = ListHorizontalPadding, vertical = ListSectionHeaderVerticalPadding),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Completed today (${completedItems.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f).semantics { heading() }
+                        )
+                        Icon(
+                            imageVector = if (completedExpanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = if (completedExpanded) "Collapse" else "Expand"
+                        )
+                    }
+                }
+                taskRows(visibleCompleted, keyPrefix = "completed")
+            }
         }
         if (onboardingActive) {
             Box(
@@ -476,7 +328,7 @@ fun TodayScreen(
         }
     }
 
-    if (showPriorityPicker) {
+    if (showPriorityPicker && selectionMode) {
         AlertDialog(
             onDismissRequest = { showPriorityPicker = false },
             title = { Text("Change priority") },
@@ -484,10 +336,9 @@ fun TodayScreen(
                 Column {
                     com.notpr.emberlist.data.model.Priority.values().forEach { p ->
                         TextButton(onClick = {
-                            viewModel.setPriorityForTasks(selectedIds.value.toList(), p)
+                            viewModel.setPriorityForTasks(selectedIds.toList(), p)
                             showPriorityPicker = false
-                            selectionMode = false
-                            selectedIds.value = emptySet()
+                            selectedIds = emptySet()
                         }) { Text(p.name) }
                     }
                 }
@@ -497,24 +348,22 @@ fun TodayScreen(
         )
     }
 
-    if (showProjectPicker) {
+    if (showProjectPicker && selectionMode) {
         AlertDialog(
             onDismissRequest = { showProjectPicker = false },
             title = { Text("Move tasks") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     TextButton(onClick = {
-                        viewModel.moveTasksToProject(selectedIds.value.toList(), null)
+                        viewModel.moveTasksToProject(selectedIds.toList(), null)
                         showProjectPicker = false
-                        selectionMode = false
-                        selectedIds.value = emptySet()
+                        selectedIds = emptySet()
                     }) { Text("Inbox") }
                     projects.forEach { project ->
                         TextButton(onClick = {
-                            viewModel.moveTasksToProject(selectedIds.value.toList(), project.id)
+                            viewModel.moveTasksToProject(selectedIds.toList(), project.id)
                             showProjectPicker = false
-                            selectionMode = false
-                            selectedIds.value = emptySet()
+                            selectedIds = emptySet()
                         }) { Text(project.name) }
                     }
                 }
@@ -524,17 +373,16 @@ fun TodayScreen(
         )
     }
 
-    if (showDeleteConfirm) {
+    if (showDeleteConfirm && selectionMode) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Delete tasks") },
-            text = { Text("Delete ${selectedIds.value.size} tasks?") },
+            text = { Text("Delete ${selectedIds.size} tasks?") },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteTasks(selectedIds.value.toList())
+                    viewModel.deleteTasks(selectedIds.toList())
                     showDeleteConfirm = false
-                    selectionMode = false
-                    selectedIds.value = emptySet()
+                    selectedIds = emptySet()
                 }) { Text("Delete") }
             },
             dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") } }
@@ -601,6 +449,141 @@ fun TodayScreen(
 }
 
 @Composable
+private fun TodayDatePicker(date: LocalDate, onDismiss: () -> Unit, onDate: (LocalDate) -> Unit) {
+    val context = LocalContext.current
+    val onDateSelected by rememberUpdatedState(onDate)
+    val dismiss by rememberUpdatedState(onDismiss)
+    DisposableEffect(context, date) {
+        val dialog = DatePickerDialog(
+            context,
+            { _, year, month, day -> onDateSelected(LocalDate.of(year, month + 1, day)) },
+            date.year,
+            date.monthValue - 1,
+            date.dayOfMonth
+        )
+        dialog.setOnDismissListener { dismiss() }
+        dialog.show()
+        onDispose {
+            dialog.setOnDismissListener(null)
+            dialog.dismiss()
+        }
+    }
+}
+
+@Composable
+private fun TodayHeader(
+    date: LocalDate,
+    openCount: Int?,
+    overdueCount: Int,
+    onOrganize: () -> Unit,
+    onSync: () -> Unit,
+    syncEnabled: Boolean,
+    syncing: Boolean
+) {
+    val dateLabel = remember(date) { date.format(DateTimeFormatter.ofPattern("EEEE, MMM d")) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ListHorizontalPadding, vertical = ListHeaderVerticalPadding)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Today",
+                modifier = Modifier.weight(1f).testTag("today-screen-title").semantics { heading() },
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold
+            )
+            IconButton(onClick = onOrganize) {
+                Icon(Icons.Default.Tune, contentDescription = "Sort and group")
+            }
+            IconButton(onClick = onSync, enabled = syncEnabled && !syncing) {
+                if (syncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.Sync, contentDescription = "Sync now")
+                }
+            }
+        }
+        Text(
+            text = buildString {
+                append(dateLabel)
+                if (openCount != null) append("  \u00b7  $openCount open")
+                if (overdueCount > 0) append("  \u00b7  $overdueCount overdue")
+            },
+            modifier = Modifier.testTag("today-summary"),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+        )
+    }
+}
+
+@Composable
+private fun TodayEmptyState() {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = ListHorizontalPadding, vertical = 36.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            Icons.Default.CheckCircleOutline,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(36.dp)
+        )
+        Text("Nothing due today", style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@Composable
+private fun TodaySelectionBar(
+    count: Int,
+    onCancel: () -> Unit,
+    onReschedule: () -> Unit,
+    onMove: () -> Unit,
+    onPriority: () -> Unit,
+    onDelete: () -> Unit
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
+        contentPadding = PaddingValues(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        item {
+            IconButton(onClick = onCancel) {
+                Icon(Icons.Default.Close, contentDescription = "Cancel selection")
+            }
+        }
+        item {
+            Text(
+                "$count selected",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+        }
+        item {
+            IconButton(onClick = onReschedule) {
+                Icon(Icons.Default.CalendarMonth, contentDescription = "Reschedule")
+            }
+        }
+        item {
+            IconButton(onClick = onMove) {
+                Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Move")
+            }
+        }
+        item {
+            IconButton(onClick = onPriority) {
+                Icon(Icons.Default.Flag, contentDescription = "Priority")
+            }
+        }
+        item {
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
 private fun FirstRunWelcomeCard(
     onAddFirstTask: () -> Unit,
     onExample: (String, String) -> Unit,
@@ -641,349 +624,5 @@ private fun FirstRunWelcomeCard(
                 modifier = Modifier.fillMaxWidth().testTag("onboarding-skip")
             ) { Text(stringResource(R.string.onboarding_skip)) }
         }
-    }
-}
-
-private enum class TodaySortMode(val label: String) {
-    MANUAL("Manual"),
-    NAME("Name"),
-    DATE("Date"),
-    DEADLINE("Deadline"),
-    PRIORITY("Priority"),
-    PROJECT("Project")
-}
-
-private enum class TodayGroupMode(val label: String) {
-    NONE("None"),
-    DATE("Date"),
-    DEADLINE("Deadline"),
-    PRIORITY("Priority")
-    ,
-    PROJECT("Projects")
-}
-
-private data class TodayGroup(
-    val title: String?,
-    val items: List<TaskListItem>
-)
-
-private sealed interface TodayManualDragResult {
-    data object None : TodayManualDragResult
-    data object Reordered : TodayManualDragResult
-    data class MakeSubtask(val draggedId: String, val parentId: String) : TodayManualDragResult
-}
-
-private class TodayManualReorderState {
-    private val itemBounds = mutableStateMapOf<String, Rect>()
-    private var dragPointerY by mutableStateOf(0f)
-    private var totalDx by mutableStateOf(0f)
-    private var draggingTaskId by mutableStateOf<String?>(null)
-    private var hoverTargetId by mutableStateOf<String?>(null)
-    private var moved by mutableStateOf(false)
-
-    fun updateBounds(taskId: String, bounds: Rect) {
-        itemBounds[taskId] = bounds
-    }
-
-    fun startDrag(taskId: String, startY: Float) {
-        draggingTaskId = taskId
-        dragPointerY = startY
-        totalDx = 0f
-        hoverTargetId = null
-        moved = false
-    }
-
-    fun updateDrag(
-        deltaX: Float,
-        deltaY: Float,
-        subtaskThresholdPx: Float,
-        reorderSnapPaddingPx: Float,
-        onMove: (draggedId: String, targetId: String) -> Unit
-    ) {
-        val draggedId = draggingTaskId ?: return
-        totalDx += deltaX
-        dragPointerY += deltaY
-        val targetId = itemBounds.entries.firstOrNull { (taskId, bounds) ->
-            taskId != draggedId && dragPointerY in (bounds.top - reorderSnapPaddingPx)..(bounds.bottom + reorderSnapPaddingPx)
-        }?.key ?: return
-        hoverTargetId = targetId
-        if (totalDx > -subtaskThresholdPx) {
-            moved = true
-            onMove(draggedId, targetId)
-        }
-    }
-
-    fun endDrag(subtaskThresholdPx: Float): TodayManualDragResult {
-        val draggedId = draggingTaskId
-        val targetId = hoverTargetId
-        val result = when {
-            draggedId != null && targetId != null && totalDx <= -subtaskThresholdPx ->
-                TodayManualDragResult.MakeSubtask(draggedId, targetId)
-            moved -> TodayManualDragResult.Reordered
-            else -> TodayManualDragResult.None
-        }
-        draggingTaskId = null
-        totalDx = 0f
-        hoverTargetId = null
-        moved = false
-        return result
-    }
-
-    fun cancelDrag() {
-        draggingTaskId = null
-        totalDx = 0f
-        hoverTargetId = null
-        moved = false
-    }
-
-    fun isDragging(taskId: String): Boolean = draggingTaskId == taskId
-    fun isAnyDragging(): Boolean = draggingTaskId != null
-}
-
-private fun sortTodayItems(
-    items: List<TaskListItem>,
-    mode: TodaySortMode
-): List<TaskListItem> {
-    return when (mode) {
-        TodaySortMode.MANUAL -> items.sortedWith(
-            compareBy<TaskListItem> { it.task.order }
-                .thenBy { it.displayDueAt ?: Long.MAX_VALUE }
-                .thenBy { it.task.title.lowercase() }
-        )
-        TodaySortMode.NAME -> items.sortedBy { it.task.title.lowercase() }
-        TodaySortMode.DATE -> items.sortedWith(compareBy<TaskListItem> { it.displayDueAt ?: Long.MAX_VALUE }.thenBy { it.task.title.lowercase() })
-        TodaySortMode.DEADLINE -> items.sortedWith(compareBy<TaskListItem> { it.task.deadlineAt ?: Long.MAX_VALUE }.thenBy { it.task.title.lowercase() })
-        TodaySortMode.PRIORITY -> items.sortedWith(compareBy<TaskListItem> { it.task.priority.ordinal }.thenBy { it.task.title.lowercase() })
-        TodaySortMode.PROJECT -> items.sortedWith(compareBy<TaskListItem> {
-            if (it.projectName.isBlank()) "inbox" else it.projectName.lowercase()
-        }.thenBy { it.task.title.lowercase() })
-    }
-}
-
-private fun buildTodayGroups(
-    parents: List<TaskListItem>,
-    subtasks: List<TaskListItem>,
-    expandedState: MutableMap<String, Boolean>,
-    groupMode: TodayGroupMode,
-    zone: ZoneId
-): List<TodayGroup> {
-    if (groupMode == TodayGroupMode.NONE) {
-        return listOf(
-            TodayGroup(
-                title = null,
-                items = flattenTaskItemsWithSubtasks(
-                    parents = parents,
-                    subtasks = subtasks,
-                    expandedState = expandedState,
-                    defaultExpanded = false
-                )
-            )
-        )
-    }
-
-    val dateFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
-    val grouped = when (groupMode) {
-        TodayGroupMode.DATE -> parents.groupBy {
-            it.displayDueAt?.let { due ->
-                Instant.ofEpochMilli(due).atZone(zone).toLocalDate().format(dateFormatter)
-            } ?: "No date"
-        }
-        TodayGroupMode.DEADLINE -> parents.groupBy {
-            it.task.deadlineAt?.let { deadline ->
-                Instant.ofEpochMilli(deadline).atZone(zone).toLocalDate().format(dateFormatter)
-            } ?: "No deadline"
-        }
-        TodayGroupMode.PRIORITY -> parents.groupBy { it.task.priority.name }
-        TodayGroupMode.PROJECT -> parents.groupBy { if (it.projectName.isBlank()) "Inbox" else it.projectName }
-        TodayGroupMode.NONE -> error("Handled above")
-    }
-
-    return grouped.entries.map { (title, groupParents) ->
-        TodayGroup(
-            title = title,
-            items = flattenTaskItemsWithSubtasks(
-                parents = groupParents,
-                subtasks = subtasks,
-                expandedState = expandedState,
-                defaultExpanded = false
-            )
-        )
-    }
-}
-
-private fun reconcileManualOrder(existing: List<String>, current: List<String>): List<String> {
-    if (current.isEmpty()) return emptyList()
-    val currentSet = current.toSet()
-    val kept = existing.filter { it in currentSet }
-    val appended = current.filterNot { it in kept }
-    return kept + appended
-}
-
-private fun applyManualOrder(
-    parents: List<TaskListItem>,
-    orderedIds: List<String>
-): List<TaskListItem> {
-    val byId = parents.associateBy { it.task.id }
-    return orderedIds.mapNotNull { byId[it] } + parents.filterNot { it.task.id in orderedIds.toSet() }
-}
-
-private fun moveTaskId(
-    orderedIds: List<String>,
-    draggedId: String,
-    targetId: String
-): List<String> {
-    val mutable = orderedIds.toMutableList()
-    val fromIndex = mutable.indexOf(draggedId)
-    val targetIndex = mutable.indexOf(targetId)
-    if (fromIndex == -1 || targetIndex == -1 || fromIndex == targetIndex) return orderedIds
-    mutable.removeAt(fromIndex)
-    val insertIndex = if (fromIndex < targetIndex) targetIndex - 1 else targetIndex
-    mutable.add(insertIndex, draggedId)
-    return mutable.toList()
-}
-
-@Composable
-private fun TaskRowSelectable(
-    item: com.notpr.emberlist.ui.components.TaskListItem,
-    selectionMode: Boolean,
-    selected: Boolean,
-    onSelectToggle: (Boolean) -> Unit,
-    onEnterSelection: () -> Unit,
-    onOpen: () -> Unit,
-    onToggle: (com.notpr.emberlist.data.model.TaskEntity) -> Unit,
-    onReschedule: ((com.notpr.emberlist.data.model.TaskEntity) -> Unit)?,
-    onDelete: (com.notpr.emberlist.data.model.TaskEntity) -> Unit,
-    showExpand: Boolean,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
-    dragState: DragToSubtaskState?,
-    onDropAsSubtask: ((com.notpr.emberlist.data.model.TaskEntity, com.notpr.emberlist.data.model.TaskEntity) -> Unit)?,
-    reorderEnabled: Boolean,
-    reorderState: TodayManualReorderState? = null,
-    onReorderMove: ((String, String) -> Unit)? = null,
-    onReorderCommit: (() -> Unit)? = null,
-    onManualSubtask: ((String, String) -> Unit)? = null
-) {
-    val isDragged = reorderState?.isDragging(item.task.id) == true
-    val dimOthers = reorderEnabled && reorderState?.isAnyDragging() == true && !isDragged
-    val modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = ListHorizontalPadding, vertical = ListTaskOuterVerticalPadding)
-        .alpha(
-            when {
-                isDragged -> 1f
-                dimOthers -> 0.4f
-                else -> 1f
-            }
-        )
-        .background(
-            if (isDragged) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-            else MaterialTheme.colorScheme.background
-        )
-        .then(
-            if (reorderEnabled && reorderState != null) {
-                Modifier.onGloballyPositioned { coords ->
-                    reorderState.updateBounds(item.task.id, coords.boundsInWindow())
-                }
-            } else {
-                Modifier
-            }
-        )
-    Row(modifier = modifier) {
-        if (selectionMode) {
-            androidx.compose.material3.Checkbox(checked = selected, onCheckedChange = null)
-        }
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(start = if (selectionMode) 8.dp else 0.dp)
-                .pointerInput(selectionMode, selected, item.task.id) {
-                    detectTapGestures(
-                        onTap = {
-                            if (selectionMode) onSelectToggle(!selected) else onOpen()
-                        },
-                        onLongPress = {
-                            if (!selectionMode) onEnterSelection()
-                        }
-                    )
-                }
-        ) {
-            TaskRow(
-                item = item,
-                onToggle = if (selectionMode) ({ _: com.notpr.emberlist.data.model.TaskEntity -> }) else onToggle,
-                onReschedule = if (selectionMode) null else onReschedule,
-                onDelete = if (selectionMode) null else onDelete,
-                onClick = null,
-                showExpand = showExpand,
-                expanded = expanded,
-                onToggleExpand = onToggleExpand,
-                dragState = dragState,
-                onDropAsSubtask = onDropAsSubtask
-            )
-        }
-        if (reorderEnabled && reorderState != null && onReorderMove != null && onReorderCommit != null) {
-            ManualReorderHandle(
-                taskId = item.task.id,
-                reorderState = reorderState,
-                onReorderMove = onReorderMove,
-                onReorderCommit = onReorderCommit,
-                onManualSubtask = onManualSubtask
-            )
-        }
-    }
-}
-
-@Composable
-private fun ManualReorderHandle(
-    taskId: String,
-    reorderState: TodayManualReorderState,
-    onReorderMove: (String, String) -> Unit,
-    onReorderCommit: () -> Unit,
-    onManualSubtask: ((String, String) -> Unit)?
-) {
-    var handleCoords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
-    val density = LocalDensity.current
-    val subtaskThresholdPx = with(density) { 56.dp.toPx() }
-    val reorderSnapPaddingPx = with(density) { 18.dp.toPx() }
-    Box(
-        modifier = Modifier
-            .padding(start = 4.dp, top = 2.dp)
-            .width(40.dp)
-            .size(40.dp)
-            .onGloballyPositioned { handleCoords = it }
-            .pointerInput(taskId) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { offset ->
-                        val coords = handleCoords ?: return@detectDragGesturesAfterLongPress
-                        reorderState.startDrag(taskId, coords.localToWindow(offset).y)
-                    },
-                    onDragEnd = {
-                        when (val result = reorderState.endDrag(subtaskThresholdPx)) {
-                            TodayManualDragResult.None -> Unit
-                            TodayManualDragResult.Reordered -> onReorderCommit()
-                            is TodayManualDragResult.MakeSubtask -> {
-                                onManualSubtask?.invoke(result.draggedId, result.parentId)
-                            }
-                        }
-                    },
-                    onDragCancel = { reorderState.cancelDrag() },
-                    onDrag = { change, dragAmount ->
-                        reorderState.updateDrag(
-                            deltaX = dragAmount.x,
-                            deltaY = dragAmount.y,
-                            subtaskThresholdPx = subtaskThresholdPx,
-                            reorderSnapPaddingPx = reorderSnapPaddingPx,
-                            onMove = onReorderMove
-                        )
-                        change.consume()
-                    }
-                )
-            }
-    ) {
-        Text(
-            text = "\u22EE\u22EE",
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
-        )
     }
 }

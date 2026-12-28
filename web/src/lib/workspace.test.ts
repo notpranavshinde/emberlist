@@ -11,11 +11,13 @@ import {
   flattenTasksWithSubtasks,
   getActiveProjects,
   getInboxTasks,
+  getNavigationCounts,
   getProjectSections,
   getProjectTasks,
   getSubtasks,
   getTaskReminderDrafts,
   getTodayViewData,
+  getUpcomingCompletedTasks,
   getUpcomingGroups,
   getUpcomingOpenTasks,
   moveTasksToSection,
@@ -26,8 +28,7 @@ import {
   reorderTask,
   reparentTaskAsSubtask,
   rescheduleTasksToDate,
-  searchArchivedTasks,
-  searchTasks,
+  createTaskSearch,
   setPriorityForTasks,
   toggleTaskCompletion,
   updateTaskFromDraft,
@@ -149,6 +150,23 @@ function createPayload(): SyncPayload {
     ],
   };
 }
+
+it('counts sidebar badges using the same membership rules as their lists', () => {
+  const payload = createEmptySyncPayload();
+  payload.tasks = [
+    createTask({ id: 'a', title: 'Inbox' }),
+    createTask({ id: 'b', title: 'Child', parentTaskId: 'a' }),
+    createTask({ id: 'c', title: 'Project', projectId: 'work' }),
+    createTask({ id: 'd', title: 'Child', parentTaskId: 'c', projectId: 'work' }),
+    createTask({ id: 'e', title: 'Gone', deletedAt: 1, projectId: 'work' }),
+    createTask({ id: 'f', title: 'Done', status: 'COMPLETED' }),
+    createTask({ id: 'g', title: 'Archive', status: 'ARCHIVED', projectId: 'work' }),
+  ];
+  const counts = getNavigationCounts(payload.tasks);
+  expect(counts.inbox).toBe(getInboxTasks(payload).length);
+  expect(counts.projects.get('work')).toBe(getProjectTasks(payload, 'work').length);
+  expect(counts.projects.size).toBe(1);
+});
 
 describe('workspace bulk task helpers', () => {
   it('creates projects in board view by default', () => {
@@ -401,12 +419,46 @@ describe('workspace bulk task helpers', () => {
       }),
     );
 
-    const upcoming = getUpcomingOpenTasks(payload, new Date('2026-03-31T00:00:00').getTime());
+    const todayStart = new Date('2026-03-31T00:00:00').getTime();
+    const todayEnd = new Date('2026-03-31T23:59:59.999').getTime();
+    const { overdue } = getTodayViewData(payload, todayStart, todayEnd);
+    const upcoming = getUpcomingOpenTasks(overdue, getUpcomingGroups(payload, todayStart));
 
     expect(upcoming.map(task => task.id)).toEqual([
       'task-overdue',
       'task-future',
     ]);
+  });
+
+  it('removes future rows from the agenda when the workspace day rolls over', () => {
+    const payload = createPayload();
+    const today = new Date('2026-03-08T00:00:00').getTime();
+    const tomorrow = new Date('2026-03-09T00:00:00').getTime();
+    payload.tasks = [
+      createTask({ id: 'open', title: 'Open', dueAt: tomorrow }),
+      createTask({ id: 'done', title: 'Done', dueAt: tomorrow, status: 'COMPLETED' }),
+    ];
+    expect(getUpcomingGroups(payload, today)[0].tasks.map(task => task.id)).toEqual(['open']);
+    expect(getUpcomingCompletedTasks(payload, today).map(task => task.id)).toEqual(['done']);
+    expect(getUpcomingGroups(payload, tomorrow)).toEqual([]);
+    expect(getUpcomingCompletedTasks(payload, tomorrow)).toEqual([]);
+  });
+
+  it('reuses a search index across midnight without keeping stale date boundaries', () => {
+    const payload = createEmptySyncPayload();
+    const now = new Date(2026, 2, 8, 10).getTime();
+    const tomorrow = new Date(2026, 2, 9).getTime();
+    payload.tasks = [
+      createTask({ id: 'a', title: 'Draft', dueAt: now }),
+      createTask({ id: 'b', title: 'Draft revised', dueAt: tomorrow, status: 'COMPLETED' }),
+      createTask({ id: 'c', title: 'Draft deleted', dueAt: now, deletedAt: now }),
+    ];
+    const search = createTaskSearch(payload);
+    expect(search('draft', new Set(['TODAY']), now).open.map(t => t.id)).toEqual(['a']);
+    const nextDay = search(' DRAFT ', new Set(['TODAY']), tomorrow);
+    expect(nextDay.open).toEqual([]);
+    expect(nextDay.completed.map(t => t.id)).toEqual(['b']);
+    expect(search('', new Set(['OVERDUE']), tomorrow).open.map(t => t.id)).toEqual(['a']);
   });
 
   it('keeps matching subtasks attached to their parent in search results', () => {
@@ -416,7 +468,7 @@ describe('workspace bulk task helpers', () => {
       createTask({ id: 'task-child-search', title: 'Draft launch copy', parentTaskId: 'task-parent-search', order: 11 }),
     );
 
-    const results = searchTasks(payload, 'draft launch', new Set(['ALL']));
+    const results = createTaskSearch(payload)('draft launch', new Set(['ALL'])).open;
 
     expect(results.map(task => task.id)).toEqual([
       'task-parent-search',
@@ -433,7 +485,7 @@ describe('workspace bulk task helpers', () => {
       createTask({ id: 'task-open-receipt', title: 'Open receipt', order: 13 }),
     );
 
-    const results = searchArchivedTasks(payload, 'receipt', new Set(['ARCHIVED']));
+    const results = createTaskSearch(payload)('receipt', new Set(['ARCHIVED'])).archived;
 
     expect(results.map(task => task.id)).toEqual(['task-archived']);
   });
@@ -451,10 +503,10 @@ describe('workspace bulk task helpers', () => {
       }),
     );
 
-    expect(searchArchivedTasks(payload, 'weekend', new Set(['ARCHIVED'])).map(task => task.id)).toEqual([
+    expect(createTaskSearch(payload)('weekend', new Set(['ARCHIVED'])).archived.map(task => task.id)).toEqual([
       'task-archived-weekend',
     ]);
-    expect(searchArchivedTasks(payload, 'home', new Set(['ARCHIVED'])).map(task => task.id)).toEqual([
+    expect(createTaskSearch(payload)('home', new Set(['ARCHIVED'])).archived.map(task => task.id)).toEqual([
       'task-archived-weekend',
     ]);
   });
@@ -472,7 +524,7 @@ describe('workspace bulk task helpers', () => {
       }),
     );
 
-    const results = searchArchivedTasks(payload, '', new Set(['ARCHIVED', 'NO_DUE']));
+    const results = createTaskSearch(payload)('', new Set(['ARCHIVED', 'NO_DUE'])).archived;
 
     expect(results.map(task => task.id)).toEqual(['task-archived-no-due']);
   });
@@ -692,7 +744,7 @@ describe('workspace bulk task helpers', () => {
       'task-upcoming-first',
       'task-upcoming-second',
     ]);
-    expect(searchTasks(payload, '', new Set()).map(task => task.id)).toEqual([
+    expect(createTaskSearch(payload)('', new Set()).open.map(task => task.id)).toEqual([
       'task-first',
       'task-upcoming-first',
       'task-second',

@@ -2,7 +2,12 @@ package com.notpr.emberlist
 
 import android.Manifest
 import android.content.Context
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -54,6 +59,25 @@ class TodayViewTest {
         assertTrue(composeRule.onAllNodesWithText(child.title).fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithTag("task-expand-${parent.id}").performClick()
         composeRule.onNodeWithText(child.title).assertIsDisplayed()
+    }
+
+    @Test
+    fun todaySelectionExposesActionsAndRestoresTheCompletionControlOnCancel() {
+        val app = ApplicationProvider.getApplicationContext<Context>() as EmberlistApp
+        val suffix = System.currentTimeMillis().toString()
+        val item = task("selection-$suffix", "Select $suffix", null).copy(order = -1)
+        runBlocking { app.container.repository.upsertTask(item) }
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(item.title).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("today-summary").assertIsDisplayed()
+        composeRule.onNodeWithTag("task-toggle-${item.id}").assertIsOff()
+        composeRule.onNodeWithText(item.title).performSemanticsAction(SemanticsActions.OnLongClick)
+        composeRule.onNodeWithText(item.title).assertIsSelected()
+        composeRule.onNodeWithText("1 selected").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Cancel selection").performClick()
+        composeRule.onNodeWithTag("task-toggle-${item.id}").assertIsOff()
     }
 
     private fun task(id: String, title: String, parentTaskId: String?) = TaskEntity(

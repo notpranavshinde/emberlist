@@ -6,8 +6,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -63,12 +65,20 @@ class SettingsScreenTest {
         composeRule.onAllNodes(isToggleable()).onFirst().performClick()
         composeRule.onAllNodes(isToggleable()).onFirst().performClick()
 
-        composeRule.onNode(hasText("Monday") and hasClickAction()).performClick()
+        weekStartButton("Monday").performClick()
         composeRule.onAllNodesWithText("Sunday").assertCountEquals(1)
         composeRule.onNodeWithText("Sunday").performClick()
-        composeRule.onNode(hasText("Sunday") and hasClickAction()).assertIsDisplayed()
-        composeRule.onNode(hasText("Sunday") and hasClickAction()).performClick()
+        weekStartButton("Sunday").performClick()
         composeRule.onNodeWithText("Monday").performClick()
-        composeRule.onNode(hasText("Monday") and hasClickAction()).assertIsDisplayed()
+        weekStartButton("Monday")
+    }
+
+    private fun weekStartButton(day: String): androidx.compose.ui.test.SemanticsNodeInteraction {
+        // The settings flow updates asynchronously after the picker closes.
+        val button = hasText(day) and hasClickAction() and !hasAnyAncestor(isDialog())
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(button).fetchSemanticsNodes().size == 1
+        }
+        return composeRule.onNode(button).assertIsDisplayed()
     }
 }

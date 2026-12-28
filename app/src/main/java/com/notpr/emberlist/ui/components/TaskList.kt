@@ -4,16 +4,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,10 +25,12 @@ import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +45,13 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -70,7 +79,7 @@ data class TaskListItem(
 fun TaskRow(
     item: TaskListItem,
     modifier: Modifier = Modifier,
-    onToggle: (TaskEntity) -> Unit,
+    onToggle: ((TaskEntity) -> Unit)?,
     onClick: (() -> Unit)? = null,
     onReschedule: ((TaskEntity) -> Unit)? = null,
     onDelete: ((TaskEntity) -> Unit)? = null,
@@ -97,13 +106,16 @@ fun TaskRow(
     val isHoverTarget = dragState?.hoverTargetId == item.task.id && dragState.draggingTaskId != item.task.id
     val hoverIndent = if (isHoverTarget) 16.dp else 0.dp
     val dragModifier = if (dragState != null && onDropAsSubtask != null) {
+        DisposableEffect(dragState, item.task.id) {
+            onDispose { dragState.unregisterTask(item.task.id) }
+        }
         Modifier
             .onGloballyPositioned { layout ->
                 coords = layout
                 dragState.registerTask(item.task)
                 dragState.updateBounds(item.task.id, layout.boundsInWindow())
             }
-            .pointerInput(item.task.id) {
+            .pointerInput(item.task, dragState) {
                 detectDragGesturesAfterLongPress(
                     onDragStart = { offset ->
                         val layout = coords ?: return@detectDragGesturesAfterLongPress
@@ -124,15 +136,27 @@ fun TaskRow(
     } else {
         Modifier
     }
-    Column(
-        modifier = modifier
-            .then(rowModifier)
-            .pointerInput(item.task.id, onReschedule, onDelete) {
+    val swipeModifier = if (onReschedule != null || onDelete != null) {
+        Modifier
+            .semantics {
+                customActions = buildList {
+                    if (onReschedule != null) add(CustomAccessibilityAction("Reschedule") {
+                        onReschedule(item.task)
+                        true
+                    })
+                    if (onDelete != null) add(CustomAccessibilityAction("Delete") {
+                        showDeleteConfirm = true
+                        true
+                    })
+                }
+            }
+            .pointerInput(item.task, onReschedule, onDelete) {
                 detectHorizontalDragGestures(
                     onHorizontalDrag = { change, dragAmount ->
                         dragX = (dragX + dragAmount).coerceIn(-thresholdPx * 1.5f, thresholdPx * 1.5f)
                         change.consume()
                     },
+                    onDragCancel = { dragX = 0f },
                     onDragEnd = {
                         when {
                             dragX <= -thresholdPx && onReschedule != null -> onReschedule(item.task)
@@ -143,24 +167,27 @@ fun TaskRow(
                 )
             }
             .offset { IntOffset(dragX.roundToInt(), 0) }
-            .then(dragModifier)
+    } else Modifier
+    Column(
+        modifier = modifier.then(rowModifier).then(swipeModifier).then(dragModifier)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp + indentPadding + hoverIndent, end = 16.dp, top = 1.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.Top
+                .padding(start = indentPadding + hoverIndent, top = 2.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TaskToggle(
-                    task = item.task,
-                    onToggle = onToggle
+            if (onToggle != null) {
+                TaskToggle(task = item.task, onToggle = onToggle)
+            } else if (item.task.priority != Priority.P4) {
+                Text(
+                    text = item.task.priority.name,
+                    color = priorityColor(item.task.priority),
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 8.dp)
                 )
             }
-            Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                 val isCompleted = item.task.status == TaskStatus.COMPLETED
                 Text(
                     text = item.task.title,
@@ -192,17 +219,17 @@ fun TaskRow(
                 }
             }
             if (showExpand) {
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowDown,
-                    contentDescription = if (expanded) "Collapse" else "Expand",
-                    modifier = Modifier
-                        .padding(top = 4.dp, start = 8.dp)
-                        .size(18.dp)
-                        .rotate(if (expanded) 180f else 0f)
-                        .testTag("task-expand-${item.task.id}")
-                        .clickable { onToggleExpand?.invoke() },
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f)
-                )
+                IconButton(
+                    onClick = { onToggleExpand?.invoke() },
+                    modifier = Modifier.testTag("task-expand-${item.task.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        modifier = Modifier.size(22.dp).rotate(if (expanded) 180f else 0f),
+                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
@@ -232,18 +259,21 @@ private fun TaskToggle(task: TaskEntity, onToggle: (TaskEntity) -> Unit) {
     val isCompleted = task.status == TaskStatus.COMPLETED
     Box(
         modifier = Modifier
-            .size(22.dp)
+            .size(48.dp)
+            .testTag("task-toggle-${task.id}")
+            .semantics { contentDescription = "${task.title}, priority ${task.priority.name}" }
+            .toggleable(value = isCompleted, role = Role.Checkbox) { onToggle(task) }
+            .padding(13.dp)
             .border(2.dp, color, CircleShape)
-            .background(if (isCompleted) color else Color.Transparent, CircleShape)
-            .clickable { onToggle(task) },
+            .background(if (isCompleted) color else Color.Transparent, CircleShape),
         contentAlignment = Alignment.Center
     ) {
         if (isCompleted) {
             Icon(
                 imageVector = Icons.Default.Check,
-                contentDescription = "Completed",
+                contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(16.dp)
             )
         }
     }
@@ -252,7 +282,7 @@ private fun TaskToggle(task: TaskEntity, onToggle: (TaskEntity) -> Unit) {
 @Composable
 private fun TaskSubtaskSummary(completedCount: Int, totalCount: Int) {
     if (totalCount <= 0) return
-    val metaColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+    val metaColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
     Row(
         modifier = Modifier.padding(top = 2.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -271,18 +301,20 @@ private fun TaskSubtaskSummary(completedCount: Int, totalCount: Int) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TaskMetaLine(item: TaskListItem) {
-    val dueLabel = buildDueLabel(item)
-    val metaColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-    Row(
+    val zone = ZoneId.systemDefault()
+    val dueLabel = remember(item.displayDueAt, item.task.allDay, zone) { buildDueLabel(item, zone) }
+    val metaColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+    FlowRow(
         modifier = Modifier.fillMaxWidth().padding(top = if (item.hasSubtasks) 3.dp else 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (dueLabel != null) {
-                val dueColor = if (item.isOverdue) Color(0xFFE05A4F) else metaColor
+                val dueColor = if (item.isOverdue) MaterialTheme.colorScheme.error else metaColor
                 Icon(
                     imageVector = Icons.Default.CalendarMonth,
                     contentDescription = null,
@@ -299,7 +331,7 @@ private fun TaskMetaLine(item: TaskListItem) {
             if (item.task.recurringRule != null) {
                 Icon(
                     imageVector = Icons.Default.Repeat,
-                    contentDescription = null,
+                    contentDescription = "Repeating",
                     tint = metaColor,
                     modifier = Modifier
                         .padding(start = if (dueLabel == null) 0.dp else 8.dp)
@@ -310,7 +342,9 @@ private fun TaskMetaLine(item: TaskListItem) {
         Text(
             text = projectLabel(item),
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = metaColor
         )
     }
 }
@@ -320,9 +354,8 @@ private fun projectLabel(item: TaskListItem): String {
     else "${item.projectName} / ${item.sectionName}"
 }
 
-private fun buildDueLabel(item: TaskListItem): String? {
+private fun buildDueLabel(item: TaskListItem, zone: ZoneId): String? {
     val dueAt = item.displayDueAt ?: return null
-    val zone = ZoneId.systemDefault()
     val dateTime = Instant.ofEpochMilli(dueAt).atZone(zone).toLocalDateTime()
     return if (item.task.allDay) {
         dateTime.toLocalDate().format(DateTimeFormatter.ofPattern("MMM d"))
@@ -333,9 +366,9 @@ private fun buildDueLabel(item: TaskListItem): String? {
 
 private fun priorityColor(priority: Priority): Color {
     return when (priority) {
-        Priority.P1 -> Color(0xFFE05A4F)
-        Priority.P2 -> Color(0xFFE0B422)
-        Priority.P3 -> Color(0xFF4B7BEC)
-        Priority.P4 -> Color(0xFFA8A29E)
+        Priority.P1 -> Color(0xFFC34535)
+        Priority.P2 -> Color(0xFFA06B09)
+        Priority.P3 -> Color(0xFF3863BE)
+        Priority.P4 -> Color(0xFF807771)
     }
 }

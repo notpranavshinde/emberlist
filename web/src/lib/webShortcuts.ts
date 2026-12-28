@@ -1,3 +1,12 @@
+export function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.closest('input, textarea, select, [contenteditable="true"]') !== null;
+}
+
+export function hasOpenOverlayDialog(): boolean {
+  return typeof document !== 'undefined' && document.querySelector('[data-overlay-dialog="true"]') !== null;
+}
+
 export type ShortcutItem = {
   keys: string;
   description: string;
