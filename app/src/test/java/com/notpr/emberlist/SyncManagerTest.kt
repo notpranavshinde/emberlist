@@ -40,6 +40,17 @@ class SyncManagerTest {
     }
 
     @Test
+    fun equalTimestampUsesSameOrderedScalarFieldsAsWeb() {
+        val left = baseTask(updatedAt = 30L, title = "Zulu").copy(order = 9)
+        val right = left.copy(title = "Alpha", order = 10)
+        val a = syncPayload(tasks = listOf(left))
+        val b = syncPayload(tasks = listOf(right))
+
+        assertEquals(right, manager.merge(a, b).tasks.single())
+        assertEquals(right, manager.merge(b, a).tasks.single())
+    }
+
+    @Test
     fun tombstoneBeatsOlderLiveRow() {
         val local = syncPayload(
             tasks = listOf(baseTask(updatedAt = 10L))

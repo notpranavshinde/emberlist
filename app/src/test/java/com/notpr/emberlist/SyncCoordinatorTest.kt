@@ -11,7 +11,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -71,12 +73,12 @@ class SyncCoordinatorTest {
         invalidations.tryEmit(Unit)
         advanceUntilIdle()
 
-        assertEquals(listOf(4_000L), scheduler.debouncedDelays)
+        assertEquals(1, scheduler.debouncedCount)
         coordinator.stop()
     }
 
     @Test
-    fun recentSyncSuppressesDebouncedLocalSync() = runTest {
+    fun recentSyncDelaysDebouncedLocalSyncUntilQuietPeriodEnds() = runTest {
         val settings = MutableStateFlow(settings(syncEnabled = true, lastSyncedAt = 995L))
         val invalidations = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 8)
         val scheduler = FakeSyncJobScheduler()
@@ -94,20 +96,21 @@ class SyncCoordinatorTest {
         coordinator.start()
         advanceUntilIdle()
         invalidations.tryEmit(Unit)
-        advanceUntilIdle()
-
-        assertEquals(0, scheduler.debouncedDelays.size)
+        runCurrent()
+        advanceTimeBy(9_994L)
+        assertEquals(0, scheduler.debouncedCount)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(1, scheduler.debouncedCount)
         coordinator.stop()
     }
 
     @Test
-    fun remoteImportInvalidationDoesNotMarkPendingOrScheduleDebounce() = runTest {
+    fun burstOfInvalidationsSchedulesOneDebouncedSyncAndKeepsPendingState() = runTest {
         val settings = MutableStateFlow(settings(syncEnabled = true, lastSyncedAt = null))
         val invalidations = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 8)
         val scheduler = FakeSyncJobScheduler()
-        val statusTracker = SyncStatusTracker().apply {
-            setApplyingRemoteChanges(true)
-        }
+        val statusTracker = SyncStatusTracker()
         val coordinatorScope = CoroutineScope(coroutineContext + SupervisorJob())
         val coordinator = SyncCoordinator(
             context = context,
@@ -121,10 +124,15 @@ class SyncCoordinatorTest {
         coordinator.start()
         advanceUntilIdle()
         invalidations.tryEmit(Unit)
+        runCurrent()
+        advanceTimeBy(4_000L)
+        invalidations.tryEmit(Unit)
+        runCurrent()
+        advanceTimeBy(4_000L)
+        assertEquals(0, scheduler.debouncedCount)
         advanceUntilIdle()
-
-        assertEquals(0, scheduler.debouncedDelays.size)
-        assertEquals(false, statusTracker.state.value.hasPendingLocalChanges)
+        assertEquals(1, scheduler.debouncedCount)
+        assertEquals(true, statusTracker.state.value.hasPendingLocalChanges)
         coordinator.stop()
     }
 
@@ -226,14 +234,14 @@ private class FakeSyncJobScheduler : SyncJobScheduler {
     var periodicCount = 0
     var cancelPendingCount = 0
     var cancelPeriodicCount = 0
-    val debouncedDelays = mutableListOf<Long>()
+    var debouncedCount = 0
 
     override fun scheduleStartup(context: Context) {
         startupCount += 1
     }
 
-    override fun scheduleDebounced(context: Context, delayMs: Long) {
-        debouncedDelays += delayMs
+    override fun scheduleDebounced(context: Context) {
+        debouncedCount++
     }
 
     override fun schedulePeriodic(context: Context) {

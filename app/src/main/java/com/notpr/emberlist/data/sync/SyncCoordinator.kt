@@ -6,10 +6,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -22,102 +24,69 @@ class SyncCoordinator(
     private val onlineFlow: Flow<Boolean> = flowOf(true),
     private val statusTracker: SyncStatusTracker = SyncStatusTracker(),
     private val scheduler: SyncJobScheduler = SyncScheduler,
+    private val onPendingChanges: suspend () -> Unit = {},
     private val nowProvider: () -> Long = System::currentTimeMillis,
     private val syncQuietPeriodMs: Long = 15_000L,
     private val debounceDelayMs: Long = 5_000L,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) {
-    @Volatile
-    private var started = false
+    private var coordinatorJob: Job? = null
 
-    @Volatile
-    private var lastSyncedAt: Long? = null
-
-    private var invalidationJob: Job? = null
-    private var hasEverBeenActive = false
-    @Volatile
-    private var currentActive = false
-    @Volatile
-    private var currentForeground = true
-    @Volatile
-    private var currentOnline = true
-
+    @Synchronized
     fun start() {
-        if (started) return
-        started = true
-
-        scope.launch {
-            settingsFlow
-                .map { it.lastSyncedAt }
-                .distinctUntilChanged()
-                .collect { lastSyncedAt = it }
-        }
-
-        scope.launch {
-            onlineFlow.distinctUntilChanged().collect { online ->
-                val wasOnline = currentOnline
-                currentOnline = online
-                statusTracker.setOnline(online)
-                if (!wasOnline && online && currentActive && currentForeground) {
+        if (coordinatorJob?.isActive == true) return
+        coordinatorJob = scope.launch {
+            var previous: Conditions? = null
+            var invalidationJob: Job? = null
+            combine(
+                settingsFlow.map { it.syncEnabled }.distinctUntilChanged(),
+                foregroundFlow,
+                onlineFlow,
+                ::Conditions
+            ).distinctUntilChanged().collect { current ->
+                statusTracker.setOnline(current.online)
+                if (current.enabled && previous?.enabled != true) {
+                    scheduler.schedulePeriodic(context)
+                    invalidationJob = launch { observeChanges() }
+                } else if (!current.enabled && previous?.enabled == true) {
+                    invalidationJob?.cancelAndJoin()
+                    invalidationJob = null
+                    scheduler.cancelPending(context)
+                    scheduler.cancelPeriodic(context)
+                }
+                if (current.canSyncNow && previous?.canSyncNow != true) {
                     scheduler.scheduleStartup(context)
                 }
+                previous = current
             }
-        }
-
-        scope.launch {
-            foregroundFlow.distinctUntilChanged().collect { foreground ->
-                val wasForeground = currentForeground
-                currentForeground = foreground
-                if (!wasForeground && foreground && currentActive && currentOnline) {
-                    scheduler.scheduleStartup(context)
-                }
-            }
-        }
-
-        scope.launch {
-            settingsFlow
-                .map { it.syncEnabled }
-                .distinctUntilChanged()
-                .collect { active ->
-                    currentActive = active
-                    onActiveStateChanged(active)
-                }
         }
     }
 
+    @Synchronized
     fun stop() {
-        if (!started) return
-        started = false
-        scope.cancel()
+        coordinatorJob?.cancel()
+        coordinatorJob = null
     }
 
-    private fun onActiveStateChanged(active: Boolean) {
-        if (!active) {
-            invalidationJob?.cancel()
-            invalidationJob = null
-            if (hasEverBeenActive) {
-                scheduler.cancelPending(context)
-                scheduler.cancelPeriodic(context)
-            }
-            return
-        }
-
-        hasEverBeenActive = true
-        if (invalidationJob?.isActive == true) return
-
-        scheduler.schedulePeriodic(context)
-        if (currentForeground && currentOnline) {
-            scheduler.scheduleStartup(context)
-        }
-        invalidationJob = scope.launch {
-            invalidationFlow.collect {
-                if (statusTracker.state.value.isApplyingRemoteChanges) return@collect
-                statusTracker.markPendingLocalChanges()
-                val lastSync = lastSyncedAt
-                if (lastSync != null && nowProvider() - lastSync < syncQuietPeriodMs) return@collect
-                scheduler.scheduleDebounced(context, debounceDelayMs)
+    private suspend fun CoroutineScope.observeChanges() {
+        var pendingWork: Job? = null
+        invalidationFlow.collect {
+            // Room delivers remote and local invalidations through the same observer.
+            // A follow-up pass is a no-op when the remote write was the only change.
+            statusTracker.markPendingLocalChanges()
+            onPendingChanges()
+            pendingWork?.cancel()
+            pendingWork = launch {
+                val lastSyncedAt = settingsFlow.first().lastSyncedAt
+                val elapsedSinceSync = lastSyncedAt?.let { (nowProvider() - it).coerceAtLeast(0) }
+                val quietTimeRemaining = elapsedSinceSync?.let { syncQuietPeriodMs - it } ?: 0L
+                delay(maxOf(debounceDelayMs, quietTimeRemaining))
+                scheduler.scheduleDebounced(context)
             }
         }
     }
 
+    private data class Conditions(val enabled: Boolean, val foreground: Boolean, val online: Boolean) {
+        val canSyncNow: Boolean get() = enabled && foreground && online
+    }
 }

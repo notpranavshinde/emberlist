@@ -47,7 +47,7 @@ class EmberlistViewModelFactory(private val container: AppContainer) : ViewModel
             modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
                 SettingsViewModel(
                     container.appContext,
-                    container.database,
+                    container.backupManager,
                     container.settingsRepository,
                     container.syncStatusTracker,
                     container.onboardingAnalytics,

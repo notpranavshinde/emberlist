@@ -14,6 +14,7 @@ import com.google.api.services.drive.DriveScopes
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -66,7 +67,9 @@ class DriveAuthManager(
             .build()
         val result = try {
             client.authorize(request).await()
-        } catch (error: Throwable) {
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
             _state.value = _state.value.copy(hasDriveScope = false)
             return DriveAuthorizationResult.Failure(toAuthorizationError(error))
         }
@@ -77,7 +80,9 @@ class DriveAuthManager(
         if (data == null) return DriveAuthorizationResult.Failure("Google authorization was cancelled.")
         val result = try {
             client.getAuthorizationResultFromIntent(data)
-        } catch (error: Throwable) {
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
             _state.value = _state.value.copy(hasDriveScope = false)
             return DriveAuthorizationResult.Failure(toAuthorizationError(error))
         }
@@ -126,7 +131,9 @@ class DriveAuthManager(
         }
         val identity = try {
             fetchGoogleIdentity(token)
-        } catch (error: Throwable) {
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
             _state.value = DriveAuthState()
             return DriveAuthorizationResult.Failure(
                 error.message ?: "Google account profile could not be verified."

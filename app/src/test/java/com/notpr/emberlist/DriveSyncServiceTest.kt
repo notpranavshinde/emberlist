@@ -12,221 +12,254 @@ import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
 import com.notpr.emberlist.data.sync.DriveAppDataClient
 import com.notpr.emberlist.data.sync.DriveFileRef
+import com.notpr.emberlist.data.sync.DriveRevision
+import com.notpr.emberlist.data.sync.DriveRevisionConflict
 import com.notpr.emberlist.data.sync.DriveSyncService
 import com.notpr.emberlist.data.sync.SyncManager
 import com.notpr.emberlist.data.sync.SyncPayload
 import com.notpr.emberlist.data.sync.SyncPayloadStore
 import com.notpr.emberlist.data.sync.SyncResult
+import com.notpr.emberlist.data.sync.hasSameEntitiesAs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import java.util.ArrayDeque
 
 @RunWith(RobolectricTestRunner::class)
 class DriveSyncServiceTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
     @Test
-    fun uploadsLocalPayloadWhenRemoteFileDoesNotExist() = runBlocking {
+    fun createsFromLatestLocalSnapshotOnlyAfterCheckingForExistingFile() = runBlocking {
         val local = payload(taskTitle = "Local")
-        val store = FakeSyncPayloadStore(local)
-        val drive = FakeDriveAppDataClient()
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+        val store = TestPayloadStore(local)
+        val drive = TestDrive()
+        drive.beforeList = {
+            store.current = payload(taskTitle = "Edited during listing")
+        }
 
-        val result = service.sync()
+        val result = service(store).sync(drive)
 
         assertTrue(result is SyncResult.Success && result.remoteCreated)
-        assertEquals(local, drive.lastUploadedPayload)
-        assertEquals(0, store.importedPayloads.size)
+        assertEquals("Edited during listing", drive.uploaded?.tasks?.single()?.title)
+        assertEquals(0, store.changedImports)
     }
 
     @Test
-    fun reReadsLocalPayloadBeforeCreatingRemoteFile() = runBlocking {
-        val initialLocal = payload(taskTitle = "Initial local", updatedAt = 10L)
-        val freshLocal = payload(taskTitle = "First local action", updatedAt = 30L)
-        val store = FakeSyncPayloadStore(initialLocal, freshLocal)
-        val drive = FakeDriveAppDataClient()
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+    fun updatesRelativeAlarmsOnlyWhenTheCommittedScheduleChanges() = runBlocking {
+        val local = payload(taskTitle = "Local")
+        val task = local.tasks.single()
+        val moved = local.copy(tasks = listOf(task.copy(dueAt = 50_000L, updatedAt = 2L)))
+        val store = TestPayloadStore(local)
+        val service = service(store)
+        val drive = TestDrive(moved)
 
-        val result = service.sync()
+        val changed = service.sync(drive) as SyncResult.Success
+        assertEquals(setOf("reminder-1"), changed.changedReminderIds)
+        assertTrue((service.sync(drive) as SyncResult.Success).changedReminderIds.isEmpty())
 
-        assertTrue(result is SyncResult.Success && result.remoteCreated)
-        assertEquals("First local action", drive.lastUploadedPayload?.tasks?.single()?.title)
-        assertEquals(0, store.importedPayloads.size)
+        val done = moved.copy(tasks = listOf(task.copy(status = TaskStatus.COMPLETED, updatedAt = 3L)))
+        val completed = service.sync(TestDrive(done)) as SyncResult.Success
+        assertEquals(setOf("reminder-1"), completed.changedReminderIds)
+        assertTrue(store.current.reminders.isEmpty())
     }
 
     @Test
-    fun mergesExistingRemotePayloadAndImportsMergedResult() = runBlocking {
+    fun readsRemoteChangesWithoutUploadingEquivalentContents() = runBlocking {
         val local = payload(taskTitle = "Local", updatedAt = 10L)
         val remote = payload(taskTitle = "Remote", updatedAt = 20L)
-        val store = FakeSyncPayloadStore(local)
-        val drive = FakeDriveAppDataClient(
-            files = mutableListOf(DriveFileRef("file-1", modifiedTimeMs = 50L)),
-            payloads = mutableMapOf("file-1" to remote)
-        )
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+        val store = TestPayloadStore(local)
+        val drive = TestDrive(remote)
 
-        val result = service.sync()
+        val result = service(store).sync(drive)
 
         assertTrue(result is SyncResult.Success && !result.remoteCreated)
-        assertEquals("Remote", drive.lastUploadedPayload?.tasks?.single()?.title)
-        assertEquals(1, store.importedPayloads.size)
-        assertEquals("Remote", store.importedPayloads.single().tasks.single().title)
+        assertEquals("Remote", store.current.tasks.single().title)
+        assertEquals(1, store.changedImports)
+        assertNull(drive.uploaded)
     }
 
     @Test
-    fun reReadsLocalPayloadBeforeImportingRemoteMerge() = runBlocking {
-        val initialLocal = payload(taskTitle = "Initial local", updatedAt = 10L)
-        val remote = payload(taskTitle = "Remote", updatedAt = 20L)
-        val freshLocal = payload(taskTitle = "First local action", updatedAt = 30L)
-        val store = FakeSyncPayloadStore(initialLocal, freshLocal)
-        val drive = FakeDriveAppDataClient(
-            files = mutableListOf(DriveFileRef("file-1", modifiedTimeMs = 50L)),
-            payloads = mutableMapOf("file-1" to remote)
-        )
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
-
-        val result = service.sync()
-
-        assertTrue(result is SyncResult.Success && !result.remoteCreated)
-        assertEquals("First local action", drive.lastUploadedPayload?.tasks?.single()?.title)
-        assertEquals(1, store.importedPayloads.size)
-        assertEquals("First local action", store.importedPayloads.single().tasks.single().title)
-    }
-
-    @Test
-    fun rejectsFutureSchemaVersions() = runBlocking {
+    fun equivalentEntitiesSkipCloudAndLocalWrites() = runBlocking {
         val local = payload(taskTitle = "Local")
-        val remote = payload(taskTitle = "Remote").copy(schemaVersion = 999)
-        val store = FakeSyncPayloadStore(local)
-        val drive = FakeDriveAppDataClient(
-            files = mutableListOf(DriveFileRef("file-1", modifiedTimeMs = 50L)),
-            payloads = mutableMapOf("file-1" to remote)
+        val remote = local.copy(
+            payloadId = "remote-id",
+            deviceId = "remote-device",
+            exportedAt = 500
         )
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+        val store = TestPayloadStore(local)
+        val drive = TestDrive(remote)
 
-        val result = service.sync()
-
-        assertTrue(result is SyncResult.Failure)
-        assertEquals(0, store.importedPayloads.size)
-        assertEquals(null, drive.lastUploadedPayload)
+        assertTrue(service(store).sync(drive) is SyncResult.Success)
+        assertNull(drive.uploaded)
+        assertEquals(0, store.changedImports)
     }
 
     @Test
-    fun malformedRemotePayloadFailsSafelyWithoutUploadingOrImporting() = runBlocking {
-        val store = FakeSyncPayloadStore(payload(taskTitle = "Local"))
-        val drive = object : FakeDriveAppDataClient(
-            files = mutableListOf(DriveFileRef("file-1", modifiedTimeMs = 50L))
-        ) {
-            override suspend fun downloadPayload(fileId: String): SyncPayload? {
-                throw SerializationException("Bad remote JSON")
-            }
+    fun racingDriveWriteRetriesFromNewRevision() = runBlocking {
+        val local = payload(taskTitle = "Local", updatedAt = 20L)
+        val remote = payload(taskTitle = "Remote", updatedAt = 10L)
+        val store = TestPayloadStore(local)
+        val drive = TestDrive(remote)
+        drive.beforeUpdate = {
+            drive.remote = payload(taskTitle = "Racing remote edit", updatedAt = 30L)
+            drive.version++
         }
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
 
-        val result = service.sync()
+        assertTrue(service(store).sync(drive) is SyncResult.Success)
+        assertNull(drive.uploaded)
+        assertEquals("Racing remote edit", store.current.tasks.single().title)
+    }
 
-        assertTrue(result is SyncResult.Failure)
+    @Test
+    fun deletionDuringUpdateRestartsFromCurrentDriveState() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local", updatedAt = 20L))
+        val drive = TestDrive(payload(taskTitle = "Deleted remote file", updatedAt = 10L))
+        drive.beforeUpdate = { drive.remote = null }
+
+        val result = service(store).sync(drive)
+
+        assertTrue(result is SyncResult.Success && result.remoteCreated)
+        assertEquals(1, drive.creates)
+        assertEquals("Local", drive.uploaded?.tasks?.single()?.title)
+    }
+
+    @Test
+    fun racingCreateIsMergedBeforeAnyUpload() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local", updatedAt = 10L))
+        val drive = TestDrive()
+        var calls = 0
+        drive.beforeList = {
+            if (++calls == 2) drive.remote = payload(taskTitle = "Created elsewhere", updatedAt = 20L)
+        }
+
+        assertTrue(service(store).sync(drive) is SyncResult.Success)
+        assertEquals(0, drive.creates)
+        assertEquals("Created elsewhere", store.current.tasks.single().title)
+    }
+
+    @Test
+    fun retriesLocalEditThatLandsDuringUpload() = runBlocking {
+        val local = payload(taskTitle = "Before upload", updatedAt = 20L)
+        val remote = payload(taskTitle = "Remote", updatedAt = 10L)
+        val store = TestPayloadStore(local)
+        val drive = TestDrive(remote)
+        drive.beforeUpdate = {
+            store.current = payload(taskTitle = "Edited while uploading", updatedAt = 30L)
+            drive.beforeUpdate = {}
+        }
+
+        val result = service(store).sync(drive)
+
+        assertTrue(result is SyncResult.Success)
+        assertEquals("Edited while uploading", drive.uploaded?.tasks?.single()?.title)
+        assertEquals("Edited while uploading", store.current.tasks.single().title)
+    }
+
+    @Test
+    fun rejectsFutureSchemaWithoutWrites() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local"))
+        val remote = payload(taskTitle = "Remote").copy(schemaVersion = 999)
+        val drive = TestDrive(remote)
+
+        assertTrue(service(store).sync(drive) is SyncResult.Failure)
+        assertEquals(0, store.changedImports)
+        assertNull(drive.uploaded)
+    }
+
+    @Test
+    fun malformedRemotePayloadFailsWithoutWrites() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local"))
+        val drive = TestDrive(payload(taskTitle = "Remote")).apply { unreadable = true }
+
+        val result = service(store).sync(drive)
+
         assertEquals(
             "Cloud sync file is invalid or corrupted. Local data was not changed.",
             (result as SyncResult.Failure).message
         )
-        assertTrue(store.importedPayloads.isEmpty())
-        assertNull(drive.lastUploadedPayload)
+        assertEquals(0, store.changedImports)
+        assertNull(drive.uploaded)
     }
 
     @Test
-    fun confirmedCorruptRecoveryOverwritesNewestFileWithLocalPayload() = runBlocking {
+    fun emptyCacheCannotReplaceUnreadableWorkspace() = runBlocking {
+        val store = TestPayloadStore(SyncPayload())
+        val drive = TestDrive(payload(taskTitle = "Corrupt")).apply { unreadable = true }
+        assertTrue(service(store).replaceCorruptRemoteWithLocal(drive) is SyncResult.Failure)
+        assertNull(drive.uploaded)
+    }
+
+    @Test
+    fun confirmedCorruptRecoveryUsesConditionalWrite() = runBlocking {
         val local = payload(taskTitle = "Local recovery")
-        val drive = FakeDriveAppDataClient(
-            files = mutableListOf(
-                DriveFileRef("older", modifiedTimeMs = 10L),
-                DriveFileRef("newest", modifiedTimeMs = 20L)
-            )
-        )
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = FakeSyncPayloadStore(local),
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+        val store = TestPayloadStore(local)
+        val drive = TestDrive(payload(taskTitle = "Corrupt")).apply { unreadable = true }
 
-        val result = service.replaceCorruptRemoteWithLocal()
-
-        assertTrue(result is SyncResult.Success)
-        assertEquals("Local recovery", drive.lastUploadedPayload?.tasks?.single()?.title)
+        assertTrue(service(store).replaceCorruptRemoteWithLocal(drive) is SyncResult.Success)
+        assertEquals(local, drive.uploaded)
+        assertEquals(0, store.changedImports)
     }
 
     @Test
-    fun overlappingSyncCallsDoNotOverlapExecution() = runBlocking {
-        val gate = CompletableDeferred<Unit>()
-        val drive = BlockingDriveAppDataClient(gate)
-        val store = FakeSyncPayloadStore(payload(taskTitle = "Local"))
-        val service = DriveSyncService(
-            context = context,
-            payloadStore = store,
-            syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
-            driveClientProvider = { drive },
-            nowProvider = { 100L }
-        )
+    fun recoveryDoesNotOverwriteFileThatBecomesReadable() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local"))
+        val drive = TestDrive(payload(taskTitle = "Readable now"))
 
-        val first = async { service.sync() }
-        val second = async { service.sync() }
-        while (drive.listCalls == 0) {
-            kotlinx.coroutines.yield()
-        }
-        assertEquals(1, drive.maxConcurrentCalls)
-        gate.complete(Unit)
-        awaitAll(first, second)
-
-        assertEquals(2, drive.listCalls)
-        assertEquals(1, drive.maxConcurrentCalls)
+        assertTrue(service(store).replaceCorruptRemoteWithLocal(drive) is SyncResult.Failure)
+        assertNull(drive.uploaded)
     }
+
+    @Test
+    fun persistentRevisionConflictsAreBounded() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local", updatedAt = 20L))
+        val drive = TestDrive(payload(taskTitle = "Remote", updatedAt = 10L))
+        drive.beforeUpdate = { drive.version++ }
+
+        assertTrue(service(store).sync(drive) is SyncResult.Failure)
+        assertEquals(4, drive.updateAttempts)
+        assertNull(drive.uploaded)
+        assertEquals(0, store.changedImports)
+    }
+
+    @Test
+    fun cancellationReleasesLockWithoutApplyingLocalChanges() = runBlocking {
+        val store = TestPayloadStore(payload(taskTitle = "Local"))
+        val drive = TestDrive(payload(taskTitle = "Remote", updatedAt = 20L))
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        drive.beforeList = {
+            entered.complete(Unit)
+            gate.await()
+        }
+        val service = service(store)
+        val first = async { service.sync(drive) }
+        entered.await()
+        val waiting = async { service.sync(drive) }
+        yield()
+        assertFalse(waiting.isCompleted)
+        first.cancelAndJoin()
+        assertTrue(first.isCancelled)
+        assertEquals(0, store.changedImports)
+        gate.complete(Unit)
+        assertTrue(waiting.await() is SyncResult.Success)
+    }
+
+    private fun service(store: TestPayloadStore) = DriveSyncService(
+        context = context,
+        payloadStore = store,
+        syncManager = SyncManager(nowProvider = { 100L }, payloadIdFactory = { "merged" }),
+        nowProvider = { 100L }
+    )
 
     private fun payload(
         taskTitle: String,
@@ -311,67 +344,62 @@ class DriveSyncServiceTest {
     }
 }
 
-private class FakeSyncPayloadStore(
-    firstExportPayload: SyncPayload,
-    vararg remainingExportPayloads: SyncPayload
-) : SyncPayloadStore {
-    private val exportPayloads = ArrayDeque<SyncPayload>().apply {
-        add(firstExportPayload)
-        remainingExportPayloads.forEach { add(it) }
-    }
-    private var lastExportPayload: SyncPayload = firstExportPayload
-    val importedPayloads = mutableListOf<SyncPayload>()
+private class TestPayloadStore(var current: SyncPayload) : SyncPayloadStore {
+    var changedImports = 0
 
-    override suspend fun exportSyncPayload(context: Context): SyncPayload {
-        if (exportPayloads.isNotEmpty()) {
-            lastExportPayload = exportPayloads.removeFirst()
+    override suspend fun exportSyncPayload(context: Context): SyncPayload = current
+
+    override suspend fun applySyncedPayloadIfUnchanged(
+        context: Context,
+        expected: SyncPayload,
+        synced: SyncPayload
+    ): Boolean {
+        if (!current.hasSameEntitiesAs(expected)) return false
+        if (!current.hasSameEntitiesAs(synced)) {
+            current = synced
+            changedImports++
         }
-        return lastExportPayload
-    }
-
-    override suspend fun importSyncPayload(payload: SyncPayload, replace: Boolean) {
-        importedPayloads += payload
+        return true
     }
 }
 
-private open class FakeDriveAppDataClient(
-    private val files: MutableList<DriveFileRef> = mutableListOf(),
-    private val payloads: MutableMap<String, SyncPayload> = mutableMapOf()
-) : DriveAppDataClient {
-    var lastUploadedPayload: SyncPayload? = null
-
-    override suspend fun listSyncFiles(name: String): List<DriveFileRef> = files.toList()
-
-    override suspend fun downloadPayload(fileId: String): SyncPayload? = payloads[fileId]
-
-    override suspend fun uploadPayload(name: String, payload: SyncPayload, existingFileId: String?): String {
-        val fileId = existingFileId ?: "new-file"
-        payloads[fileId] = payload
-        if (files.none { it.id == fileId }) {
-            files += DriveFileRef(fileId, modifiedTimeMs = 100L)
-        }
-        lastUploadedPayload = payload
-        return fileId
-    }
-}
-
-private class BlockingDriveAppDataClient(
-    private val gate: CompletableDeferred<Unit>
-) : DriveAppDataClient {
-    var listCalls = 0
-    private var currentCalls = 0
-    var maxConcurrentCalls = 0
+private class TestDrive(var remote: SyncPayload? = null) : DriveAppDataClient {
+    var uploaded: SyncPayload? = null
+    var version = 1
+    var creates = 0
+    var updateAttempts = 0
+    var unreadable = false
+    var beforeList: suspend () -> Unit = {}
+    var beforeUpdate: () -> Unit = {}
 
     override suspend fun listSyncFiles(name: String): List<DriveFileRef> {
-        currentCalls += 1
-        maxConcurrentCalls = maxOf(maxConcurrentCalls, currentCalls)
-        listCalls += 1
-        gate.await()
-        currentCalls -= 1
-        return emptyList()
+        beforeList()
+        return if (remote == null) emptyList() else listOf(DriveFileRef("workspace", 10L))
     }
 
-    override suspend fun downloadPayload(fileId: String): SyncPayload? = null
+    override suspend fun readRevision(fileId: String): DriveRevision {
+        if (remote == null) throw DriveRevisionConflict()
+        return DriveRevision("$version", "etag-$version")
+    }
 
-    override suspend fun uploadPayload(name: String, payload: SyncPayload, existingFileId: String?): String = "new-file"
+    override suspend fun downloadPayload(fileId: String): SyncPayload {
+        if (unreadable) throw SerializationException("Malformed JSON")
+        return remote ?: throw DriveRevisionConflict()
+    }
+
+    override suspend fun createPayload(name: String, payload: SyncPayload): String {
+        creates++
+        remote = payload
+        uploaded = payload
+        return "workspace"
+    }
+
+    override suspend fun updatePayload(fileId: String, revision: DriveRevision, payload: SyncPayload) {
+        updateAttempts++
+        beforeUpdate()
+        if (readRevision(fileId) != revision) throw DriveRevisionConflict()
+        version++
+        remote = payload
+        uploaded = payload
+    }
 }

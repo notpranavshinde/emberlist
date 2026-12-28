@@ -12,8 +12,6 @@ import com.notpr.emberlist.data.onboarding.OnboardingRepository
 import com.notpr.emberlist.data.sync.DriveAuthManager
 import com.notpr.emberlist.data.sync.DriveSyncService
 import com.notpr.emberlist.data.sync.DriveConnectAndSyncUseCase
-import com.notpr.emberlist.data.sync.DriveAuthorizationResult
-import com.notpr.emberlist.data.sync.GoogleDriveAppDataClient
 import com.notpr.emberlist.data.sync.observeAppForeground
 import com.notpr.emberlist.data.sync.observeNetworkConnectivity
 import com.notpr.emberlist.data.sync.observeSyncInvalidations
@@ -21,7 +19,7 @@ import com.notpr.emberlist.data.sync.SyncCoordinator
 import com.notpr.emberlist.data.sync.SyncManager
 import com.notpr.emberlist.data.sync.SyncStatusTracker
 import com.notpr.emberlist.ui.UndoController
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.combine
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
@@ -53,27 +51,23 @@ class AppContainer(context: Context) {
     val driveSyncService = DriveSyncService(
         context = appContext,
         payloadStore = backupManager,
-        syncManager = syncManager,
-        driveClientProvider = {
-            when (val authorization = driveAuthManager.authorize()) {
-                is DriveAuthorizationResult.Authorized ->
-                    GoogleDriveAppDataClient(authorization.access.accessToken)
-                else -> null
-            }
-        },
-        statusTracker = syncStatusTracker
+        syncManager = syncManager
     )
     val driveConnectAndSync = DriveConnectAndSyncUseCase(
         authManager = driveAuthManager,
         syncService = driveSyncService,
         settingsRepository = settingsRepository,
-        statusTracker = syncStatusTracker
+        statusTracker = syncStatusTracker,
+        refreshReminder = reminderScheduler::refreshFromSync
     )
     val syncCoordinator = SyncCoordinator(
         context = appContext,
-        settingsFlow = settingsRepository.settings,
-        invalidationFlow = database.observeSyncInvalidations().onEach {
-            settingsRepository.updateDrivePendingChanges(true)
+        settingsFlow = combine(settingsRepository.settings, settingsRepository.driveWorkspace) { settings, workspace ->
+            settings.copy(syncEnabled = settings.syncEnabled && workspace.isBound)
+        },
+        invalidationFlow = database.observeSyncInvalidations(),
+        onPendingChanges = {
+            settingsRepository.recordDrivePendingChanges { syncStatusTracker.state.value.hasPendingLocalChanges }
         },
         foregroundFlow = observeAppForeground(),
         onlineFlow = observeNetworkConnectivity(appContext),

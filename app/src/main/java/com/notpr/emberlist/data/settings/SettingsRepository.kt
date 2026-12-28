@@ -1,6 +1,7 @@
 package com.notpr.emberlist.data.settings
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -82,26 +83,46 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { it[KEY_ANALYTICS_ENABLED] = value }
     }
 
-    suspend fun bindDriveWorkspace(
+    suspend fun bindDriveWorkspace(accountId: String, email: String?, displayName: String?) {
+        dataStore.edit { it.setDriveBinding(accountId, email, displayName) }
+    }
+
+    suspend fun recordDriveSync(
+        accountId: String,
+        email: String?,
+        displayName: String?,
+        syncedAt: Long,
+        hasPendingChanges: () -> Boolean
+    ) {
+        dataStore.edit { prefs ->
+            prefs.setDriveBinding(accountId, email, displayName)
+            prefs[KEY_LAST_SYNCED_AT] = syncedAt.toString()
+            prefs[KEY_DRIVE_PENDING_CHANGES] = hasPendingChanges()
+        }
+    }
+
+    private fun MutablePreferences.setDriveBinding(
         accountId: String,
         email: String?,
         displayName: String?
     ) {
-        dataStore.edit { prefs ->
-            prefs[KEY_DRIVE_ACCOUNT_ID] = accountId
-            email?.let { prefs[KEY_DRIVE_ACCOUNT_EMAIL] = it } ?: prefs.remove(KEY_DRIVE_ACCOUNT_EMAIL)
-            displayName?.let { prefs[KEY_DRIVE_ACCOUNT_NAME] = it } ?: prefs.remove(KEY_DRIVE_ACCOUNT_NAME)
-            prefs[KEY_DRIVE_INITIAL_SYNC] = true
-            prefs[KEY_DRIVE_PENDING_CHANGES] = false
-        }
+        this[KEY_DRIVE_ACCOUNT_ID] = accountId
+        email?.let { this[KEY_DRIVE_ACCOUNT_EMAIL] = it } ?: remove(KEY_DRIVE_ACCOUNT_EMAIL)
+        displayName?.let { this[KEY_DRIVE_ACCOUNT_NAME] = it } ?: remove(KEY_DRIVE_ACCOUNT_NAME)
+        this[KEY_DRIVE_INITIAL_SYNC] = true
     }
 
-    suspend fun updateDrivePendingChanges(value: Boolean) {
-        dataStore.edit { it[KEY_DRIVE_PENDING_CHANGES] = value }
+    suspend fun recordDrivePendingChanges(hasPendingChanges: () -> Boolean) {
+        dataStore.edit { prefs ->
+            if (prefs[KEY_DRIVE_INITIAL_SYNC] == true) {
+                prefs[KEY_DRIVE_PENDING_CHANGES] = hasPendingChanges()
+            }
+        }
     }
 
     suspend fun clearDriveWorkspaceBinding() {
         dataStore.edit { prefs ->
+            prefs.remove(KEY_LAST_SYNCED_AT)
             prefs.remove(KEY_DRIVE_ACCOUNT_ID)
             prefs.remove(KEY_DRIVE_ACCOUNT_EMAIL)
             prefs.remove(KEY_DRIVE_ACCOUNT_NAME)

@@ -85,6 +85,58 @@ class BackupManagerTest {
     }
 
     @Test
+    fun syncSnapshotRejectsConcurrentRoomEditAndPreservesActivity() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java).build()
+        try {
+            seedDatabase(db)
+            val manager = BackupManager(db)
+            val expected = manager.exportSyncPayload(context)
+            val task = expected.tasks.single()
+            val edited = task.copy(title = "Edited locally", updatedAt = task.updatedAt + 1)
+            db.taskDao().upsert(edited)
+            val synced = expected.copy(tasks = listOf(task.copy(title = "Outdated sync")), reminders = emptyList())
+
+            assertFalse(manager.applySyncedPayloadIfUnchanged(context, expected, synced))
+            assertEquals(edited, db.taskDao().getAll().single())
+            assertEquals(1, db.reminderDao().getAll().size)
+
+            val latest = manager.exportSyncPayload(context)
+            val completed = edited.copy(status = TaskStatus.COMPLETED, updatedAt = edited.updatedAt + 1)
+            assertTrue(manager.applySyncedPayloadIfUnchanged(
+                context,
+                latest,
+                latest.copy(tasks = listOf(completed), reminders = emptyList())
+            ))
+            assertEquals(completed, db.taskDao().getAll().single())
+            assertTrue(db.reminderDao().getAll().isEmpty())
+            assertEquals(1, db.activityDao().getAll().size)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun signOutOnlyClearsTheConfirmedWorkspace() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java).build()
+        try {
+            seedDatabase(db)
+            val manager = BackupManager(db)
+            val confirmed = manager.exportSyncPayload(context)
+            val edit = confirmed.tasks.single().copy(title = "Not uploaded yet")
+            db.taskDao().upsert(edit)
+            assertFalse(manager.clearSyncedWorkspace(context, confirmed))
+            assertEquals(edit, db.taskDao().getAll().single())
+            assertTrue(manager.clearSyncedWorkspace(context, manager.exportSyncPayload(context)))
+            assertTrue(db.taskDao().getAll().isEmpty())
+            assertTrue(db.activityDao().getAll().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun importsLegacyFlatBackupPayload() = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java)

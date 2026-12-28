@@ -7,8 +7,12 @@ import com.notpr.emberlist.data.model.ReminderType
 import com.notpr.emberlist.data.model.SectionEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.UUID
 
 class SyncManager(
@@ -204,15 +208,37 @@ class SyncManager(
             if (leftDeleted != rightDeleted) return if (leftDeleted) left else right
         }
 
-        return if (stableTieBreak(left) >= stableTieBreak(right)) left else right
+        if (left == right) return left
+
+        // Match web even when JSON fields arrive in a different order. Only
+        // distinct rows with identical timestamps need the slower comparison.
+        val a = fields(left)
+        val b = fields(right)
+        for (key in a.keys.sorted()) {
+            val x = a.getValue(key).jsonPrimitive
+            val y = b.getValue(key).jsonPrimitive
+            if (x == y) continue
+            if (x == JsonNull) return right
+            if (y == JsonNull) return left
+            val comparison = if (!x.isString && x.doubleOrNull != null) {
+                val first = x.content.toDouble()
+                val second = y.content.toDouble()
+                if (first == second) continue
+                first.compareTo(second)
+            } else {
+                x.content.compareTo(y.content)
+            }
+            if (comparison != 0) return if (comparison > 0) left else right
+        }
+        return left
     }
 
-    private fun stableTieBreak(value: Any): String = when (value) {
-        is ProjectEntity -> json.encodeToString(value)
-        is SectionEntity -> json.encodeToString(value)
-        is TaskEntity -> json.encodeToString(value)
-        is ReminderEntity -> json.encodeToString(value)
-        is LocationEntity -> json.encodeToString(value)
-        else -> value.toString()
-    }
+    private fun fields(value: Any) = when (value) {
+        is ProjectEntity -> json.encodeToJsonElement(value)
+        is SectionEntity -> json.encodeToJsonElement(value)
+        is TaskEntity -> json.encodeToJsonElement(value)
+        is ReminderEntity -> json.encodeToJsonElement(value)
+        is LocationEntity -> json.encodeToJsonElement(value)
+        else -> error("Unsupported sync entity")
+    }.jsonObject
 }

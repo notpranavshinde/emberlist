@@ -11,7 +11,7 @@ import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.SectionEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.sync.CURRENT_SYNC_SCHEMA_VERSION
-import com.notpr.emberlist.data.sync.SyncManager
+import com.notpr.emberlist.data.sync.hasSameEntitiesAs
 import com.notpr.emberlist.data.sync.SyncPayload
 import com.notpr.emberlist.data.sync.SyncPayloadStore
 import androidx.room.withTransaction
@@ -42,32 +42,40 @@ class BackupManager(private val database: EmberlistDatabase) : SyncPayloadStore 
     }
 
     override suspend fun exportSyncPayload(context: Context): SyncPayload = withContext(Dispatchers.IO) {
-        buildSyncPayload(context)
+        database.withTransaction { buildSyncPayload(context) }
     }
 
-    override suspend fun importSyncPayload(payload: SyncPayload, replace: Boolean) {
-        withContext(Dispatchers.IO) {
-            applySyncPayload(payload, replace)
-        }
-    }
-
-    override suspend fun mergeAndImportSyncPayload(
+    override suspend fun applySyncedPayloadIfUnchanged(
         context: Context,
-        incomingPayload: SyncPayload,
-        syncManager: SyncManager,
-        replace: Boolean
-    ): SyncPayload = withContext(Dispatchers.IO) {
+        expected: SyncPayload,
+        synced: SyncPayload
+    ): Boolean = withContext(Dispatchers.IO) {
         database.withTransaction {
-            if (replace) {
-                applySyncPayloadInCurrentTransaction(incomingPayload, replace = true)
-                incomingPayload
-            } else {
-                val latestLocalPayload = buildSyncPayload(context)
-                val mergedPayload = syncManager.merge(latestLocalPayload, incomingPayload)
-                applySyncPayloadInCurrentTransaction(mergedPayload, replace = false)
-                mergedPayload
+            val current = buildSyncPayload(context)
+            if (!current.hasSameEntitiesAs(expected)) return@withTransaction false
+            if (!current.hasSameEntitiesAs(synced)) {
+                synced.projects.changedFrom(current.projects).forEach { database.projectDao().upsert(it) }
+                synced.sections.changedFrom(current.sections).forEach { database.sectionDao().upsert(it) }
+                synced.tasks.changedFrom(current.tasks).forEach { database.taskDao().upsert(it) }
+                synced.reminders.changedFrom(current.reminders).forEach { database.reminderDao().upsert(it) }
+                synced.locations.changedFrom(current.locations).forEach { database.locationDao().upsert(it) }
+                val syncedReminderIds = synced.reminders.mapTo(mutableSetOf(), ReminderEntity::id)
+                current.reminders.filter { it.id !in syncedReminderIds }.forEach { database.reminderDao().delete(it.id) }
             }
+            true
         }
+    }
+
+    suspend fun clearSyncedWorkspace(context: Context, expected: SyncPayload): Boolean =
+        database.withTransaction {
+            if (!buildSyncPayload(context).hasSameEntitiesAs(expected)) return@withTransaction false
+            database.clearAllTables()
+            true
+        }
+
+    private fun <T> List<T>.changedFrom(previous: List<T>): List<T> {
+        val previousEntities = previous.toHashSet()
+        return filterNot { it in previousEntities }
     }
 
     suspend fun exportToUri(context: Context, contentResolver: ContentResolver, uri: Uri) {

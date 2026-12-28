@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.notpr.emberlist.data.EmberlistDatabase
+import com.notpr.emberlist.data.backup.BackupManager
 import com.notpr.emberlist.data.settings.DriveWorkspaceState
 import com.notpr.emberlist.data.settings.SettingsRepository
 import com.notpr.emberlist.data.settings.SettingsState
@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
 
 class SettingsViewModel(
     private val context: Context,
-    private val database: EmberlistDatabase,
+    private val backupManager: BackupManager,
     private val settingsRepository: SettingsRepository,
     private val syncStatusTracker: SyncStatusTracker,
     private val onboardingAnalytics: OnboardingAnalytics,
@@ -81,17 +81,20 @@ class SettingsViewModel(
         viewModelScope.launch {
             if (_syncUiState.value.isSyncing) return@launch
             _syncUiState.value = SyncUiState(isSyncing = true, status = "Syncing before sign out…")
-            when (val result = driveConnectAndSync.start()) {
+            val operation = driveConnectAndSync.syncAndDisconnect { confirmed ->
+                if (!backupManager.clearSyncedWorkspace(context, confirmed)) return@syncAndDisconnect false
+                confirmed.reminders.forEach { reminderScheduler.cancelReminder(it.id) }
+                reminderScheduler.cancelAll()
+                File(context.filesDir, "backup").deleteRecursively()
+                onboardingRepository.resetForSignedOutWorkspace()
+                true
+            }
+            when (operation) {
                 is DriveConnectAndSyncResult.Success -> {
-                    reminderScheduler.cancelAll()
-                    database.clearAllTables()
-                    File(context.filesDir, "backup").deleteRecursively()
-                    onboardingRepository.resetForSignedOutWorkspace()
-                    driveConnectAndSync.disconnect()
                     _syncUiState.value = SyncUiState(status = "Signed out. Local workspace data was cleared.")
                 }
                 is DriveConnectAndSyncResult.Failure ->
-                    _syncUiState.value = SyncUiState(error = "Could not sign out safely: ${result.message}")
+                    _syncUiState.value = SyncUiState(error = "Could not sign out safely: ${operation.message}")
                 DriveConnectAndSyncResult.Cancelled,
                 is DriveConnectAndSyncResult.AuthorizationRequired ->
                     _syncUiState.value = SyncUiState(error = "Reconnect to Google Drive to sync before signing out.")

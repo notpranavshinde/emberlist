@@ -83,6 +83,19 @@ class ReminderScheduler(
         NotificationManagerCompat.from(context).cancel(reminderId.hashCode())
     }
 
+    suspend fun refreshFromSync(id: String) {
+        // Re-read after the Room transaction in case the user has already edited this alarm.
+        val reminder = repository.getReminder(id)
+        val task = reminder?.let { repository.getTask(it.taskId) }
+        if (reminder == null || !reminder.enabled || task == null || task.deletedAt != null ||
+            task.status != TaskStatus.OPEN || computeTriggerAt(task, reminder) == null
+        ) {
+            cancelReminder(id)
+        } else {
+            scheduleReminder(task, reminder)
+        }
+    }
+
     suspend fun rescheduleAll() {
         val reminders = repository.getEnabledReminders()
         reminders.forEach { reminder ->

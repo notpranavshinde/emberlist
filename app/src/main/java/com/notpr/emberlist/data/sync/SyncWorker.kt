@@ -14,26 +14,20 @@ class SyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? EmberlistApp ?: return Result.failure()
         val container = app.container
-        container.syncStatusTracker.setSyncing(true)
         val settings = container.settingsRepository.settings.first()
-        if (!settings.syncEnabled) {
-            container.syncStatusTracker.setSyncing(false)
-            return Result.success()
-        }
+        if (!settings.syncEnabled) return Result.success()
 
-        return try {
-            when (container.driveConnectAndSync.start()) {
-                is DriveConnectAndSyncResult.Success -> {
-                    Result.success()
-                }
-                is DriveConnectAndSyncResult.Failure -> {
-                    Result.retry()
-                }
-                DriveConnectAndSyncResult.Cancelled,
-                is DriveConnectAndSyncResult.AuthorizationRequired -> Result.success()
+        return when (container.driveConnectAndSync.runBackgroundSync()) {
+            is DriveConnectAndSyncResult.Failure -> {
+                if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.success()
             }
-        } finally {
-            container.syncStatusTracker.setSyncing(false)
+            is DriveConnectAndSyncResult.Success,
+            DriveConnectAndSyncResult.Cancelled,
+            is DriveConnectAndSyncResult.AuthorizationRequired -> Result.success()
         }
+    }
+
+    private companion object {
+        const val MAX_RETRIES = 3
     }
 }

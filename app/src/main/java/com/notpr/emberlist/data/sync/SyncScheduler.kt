@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 
 interface SyncJobScheduler {
     fun scheduleStartup(context: Context)
-    fun scheduleDebounced(context: Context, delayMs: Long)
+    fun scheduleDebounced(context: Context)
     fun schedulePeriodic(context: Context)
     fun cancelPending(context: Context)
     fun cancelPeriodic(context: Context)
@@ -38,18 +38,17 @@ object SyncScheduler : SyncJobScheduler {
             .addTag(STARTUP_WORK_NAME)
             .build()
         WorkManager.getInstance(context)
-            .enqueueUniqueWork(STARTUP_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+            .enqueueUniqueWork(STARTUP_WORK_NAME, ExistingWorkPolicy.KEEP, request)
     }
 
-    override fun scheduleDebounced(context: Context, delayMs: Long) {
+    override fun scheduleDebounced(context: Context) {
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(connectedConstraints())
-            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
             .addTag(DEBOUNCED_WORK_NAME)
             .build()
         WorkManager.getInstance(context)
-            .enqueueUniqueWork(DEBOUNCED_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+            .enqueueUniqueWork(STARTUP_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
     }
 
     override fun schedulePeriodic(context: Context) {

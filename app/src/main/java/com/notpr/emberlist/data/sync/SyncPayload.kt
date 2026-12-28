@@ -22,3 +22,13 @@ data class SyncPayload(
     val reminders: List<ReminderEntity> = emptyList(),
     val locations: List<LocationEntity> = emptyList()
 )
+
+internal fun SyncPayload.hasSameEntitiesAs(other: SyncPayload): Boolean =
+    projects.sameEntitiesAs(other.projects) &&
+        sections.sameEntitiesAs(other.sections) &&
+        tasks.sameEntitiesAs(other.tasks) &&
+        reminders.sameEntitiesAs(other.reminders) &&
+        locations.sameEntitiesAs(other.locations)
+
+private fun <T> List<T>.sameEntitiesAs(other: List<T>): Boolean =
+    size == other.size && (this == other || groupingBy { it }.eachCount() == other.groupingBy { it }.eachCount())
