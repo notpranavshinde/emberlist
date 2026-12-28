@@ -1,6 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { downloadSyncPayload, readDriveSyncPayload, uploadSyncPayload } from '../../api/_lib/drive.js';
-import { afterEach, vi } from 'vitest';
 import { MAX_SYNC_BODY_BYTES } from '../../api/_lib/sync-payload.js';
 
 describe('Drive sync download reader', () => {
@@ -42,9 +41,9 @@ describe('Drive sync download reader', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('fails closed when Drive cannot supply an atomic update ETag', async () => {
+  it.each([undefined, '*', 'W/"weak"'])('rejects unusable Drive ETag %s', async (etag) => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      id: 'file', version: '7',
+      id: 'file', version: '7', etag,
     }))));
 
     await expect(uploadSyncPayload('access', validPayload(), {
@@ -66,14 +65,13 @@ describe('Drive sync download reader', () => {
     expect(fetchMock.mock.calls[1][0]).toContain('fields=id%2Cversion');
   });
 
-  it('returns the new Drive version after an unconditional PATCH', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'file', version: '8' })));
+  it('rejects unconditional updates before contacting Drive', async () => {
+    const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(uploadSyncPayload('access', validPayload(), { fileId: 'file' }))
-      .resolves.toEqual({ id: 'file', version: '8' });
-    expect(fetchMock.mock.calls[0][0]).toContain('fields=id%2Cversion');
-    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+      .rejects.toMatchObject({ statusCode: 409, code: 'revision_conflict' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('returns a committed new workspace without a fallible post-commit visibility read', async () => {
@@ -104,7 +102,8 @@ describe('Drive sync download reader', () => {
         files: [{ id: 'file', modifiedTime: '2026-08-21T00:00:00Z' }],
       })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'file', version: '7' })))
-      .mockResolvedValueOnce(new Response(JSON.stringify(payload)));
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload)))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'file', version: '7' })));
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(downloadSyncPayload('access')).resolves.toEqual({
@@ -114,6 +113,20 @@ describe('Drive sync download reader', () => {
     });
     expect(fetchMock.mock.calls[1][0]).toContain('/drive/v3/files/file?fields=id%2Cversion');
     expect(fetchMock.mock.calls[2][0]).toContain('/drive/v3/files/file?alt=media');
+    expect(fetchMock.mock.calls[3][0]).toBe(fetchMock.mock.calls[1][0]);
+  });
+
+  it('rejects a changed version during the download', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ files: [{ id: 'file' }] }))
+      .mockResolvedValueOnce(Response.json({ id: 'file', version: '7' }))
+      .mockResolvedValueOnce(Response.json(validPayload()))
+      .mockResolvedValueOnce(Response.json({ id: 'file', version: '8' })));
+
+    await expect(downloadSyncPayload('access')).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'revision_conflict',
+    });
   });
 
   it('rejects an oversized declared response before buffering', async () => {

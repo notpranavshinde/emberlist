@@ -32,7 +32,7 @@ Open release work is tracked in [`TODO.md`](TODO.md).
 
 Android keeps an account-bound workspace cache in Room. The web client keeps an account-bound workspace cache in IndexedDB. A Google account with Drive app-data access is required before either workspace can be used; returning users can keep editing cached data during a temporary outage.
 
-Both clients automatically exchange a versioned `SyncPayload` through one hidden `emberlist_sync.json` file in the user's Drive app-data folder. Merge behavior is deterministic, uses deletion tombstones, and repairs invalid references after conflicts.
+Both clients automatically exchange a versioned `SyncPayload` through one hidden `emberlist_sync.json` file in the user's Drive app-data folder. Both clients check the Drive revision before writing and retry conflicting edits against a fresh snapshot. Tasks, projects and sections use deletion tombstones. See the [sync design and rollout notes](docs/modernization.md#sync-replacement) for account checks, offline behavior and older client compatibility.
 
 The web serverless API handles OAuth, Drive sync, and the remote MCP endpoint at `https://emberlist.dev/api/mcp`. Vercel rewrites the MCP URLs to the existing `web/api/drive/sync-file.js` function, which dispatches to handlers in `web/server/mcp/`. It does not maintain a task database: MCP workspace content remains in the user's Drive file. Postgres stores only OAuth/security metadata, hashed tokens, encrypted grant credentials, and content-free mutation replay records. Android system backup and device transfer exclude task content, locations, sync identity, and private JSON snapshots; only non-content settings are eligible.
 

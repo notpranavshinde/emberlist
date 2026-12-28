@@ -27,6 +27,7 @@
 - [x] Automated raw-replacement validation, stale-revision, atomic precondition, and semantic/merge retry tests pass.
 - [ ] Product analytics and logs are verified free of MCP workspace data, raw arguments, titles, and bearer tokens.
 - [ ] Mandatory Google onboarding, account mismatch, offline-returning-user, and sign-out clearing flows manually exercised.
+- [ ] Verify the protocol 2 browser and Drive endpoint together, including two-client conflict recovery and the reload path for a cached web bundle.
 - [ ] Complete the remaining production-integration checks: revoke a disposable grant and confirm synchronization in both web and Android without disconnecting the installed personal plugin grant. The production mutation sequence is verified above.
 - [x] The personal Codex plugin validates from the personal marketplace and exposes both skills and every expected MCP tool.
 - [ ] Rollback criteria and release owner sign-off recorded.

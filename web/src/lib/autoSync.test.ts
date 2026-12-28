@@ -1,77 +1,168 @@
-import { describe, expect, it } from 'vitest';
-import {
-  AUTO_SYNC_QUIET_PERIOD_MS,
-  isAutoSyncActive,
-  resolveDebouncedSyncDelay,
-  shouldRunActivationSync,
-  shouldRunConnectivityRegainSync,
-  shouldRunForegroundSync,
-  shouldScheduleDebouncedSync,
-} from './autoSync';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SyncQueue } from './autoSync'
 
-describe('autoSync policy', () => {
-  it('becomes active only when sync is enabled and a cloud session exists', () => {
-    expect(isAutoSyncActive({ autoSyncEnabled: false, hasCloudSession: true })).toBe(false);
-    expect(isAutoSyncActive({ autoSyncEnabled: true, hasCloudSession: false })).toBe(false);
-    expect(isAutoSyncActive({ autoSyncEnabled: true, hasCloudSession: true })).toBe(true);
-  });
+type Run = ConstructorParameters<typeof SyncQueue>[0]
+type Outcome = Awaited<ReturnType<Run>>
 
-  it('requests a startup sync when sync becomes active', () => {
-    expect(
-      shouldRunActivationSync(
-        { autoSyncEnabled: false, hasCloudSession: true },
-        { autoSyncEnabled: true, hasCloudSession: true },
-      ),
-    ).toBe(true);
-  });
+function deferredOutcome() {
+  let resolve!: (outcome: Outcome) => void
+  const promise = new Promise<Outcome>(complete => { resolve = complete })
+  return { promise, resolve }
+}
 
-  it('schedules debounced syncs for local changes only when active', () => {
-    expect(
-      shouldScheduleDebouncedSync({
-        autoSyncEnabled: true,
-        hasCloudSession: true,
-        isOnline: true,
-        isSyncing: false,
-        applyingRemoteChanges: false,
-        lastSyncedAt: null,
-        now: 1_000,
-      }),
-    ).toBe(true);
-  });
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+})
 
-  it('defers local changes until the post-sync quiet period ends', () => {
-    expect(
-      resolveDebouncedSyncDelay({
-        autoSyncEnabled: true,
-        hasCloudSession: true,
-        isOnline: true,
-        isSyncing: false,
-        applyingRemoteChanges: false,
-        lastSyncedAt: 995,
-        now: 1_000,
-        syncQuietPeriodMs: AUTO_SYNC_QUIET_PERIOD_MS,
-      }),
-    ).toBe(9_995);
-  });
+afterEach(() => {
+  vi.useRealTimers()
+})
 
-  it('does not schedule debounced syncs for remote-import changes', () => {
-    expect(
-      shouldScheduleDebouncedSync({
-        autoSyncEnabled: true,
-        hasCloudSession: true,
-        isOnline: true,
-        isSyncing: false,
-        applyingRemoteChanges: true,
-        lastSyncedAt: null,
-        now: 1_000,
-      }),
-    ).toBe(false);
-  });
+describe('sync queue', () => {
+  it('batches edits until the workspace has been quiet for 1.5 seconds', async () => {
+    const run = vi.fn<Run>().mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
 
-  it('runs immediate syncs on foreground and connectivity regain when active', () => {
-    const state = { autoSyncEnabled: true, hasCloudSession: true };
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(1_000)
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(1_499)
+    expect(run).not.toHaveBeenCalled()
 
-    expect(shouldRunForegroundSync(false, true, state)).toBe(true);
-    expect(shouldRunConnectivityRegainSync(false, true, state)).toBe(true);
-  });
-});
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledExactlyOnceWith('automatic', expect.any(AbortSignal))
+  })
+
+  it('starts a pass within ten seconds even during continuous edits', async () => {
+    const run = vi.fn<Run>().mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    queue.edit()
+    for (let elapsed = 1_000; elapsed < 10_000; elapsed += 1_000) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      queue.edit()
+    }
+    await vi.advanceTimersByTimeAsync(999)
+    expect(run).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('shares an active pass and runs one follow-up for edits made during it', async () => {
+    const active = deferredOutcome()
+    const run = vi.fn<Run>().mockReturnValueOnce(active.promise).mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    const first = queue.request('manual')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queue.request()).toBe(first)
+    expect(run).toHaveBeenCalledExactlyOnceWith('manual', expect.any(AbortSignal))
+    queue.edit()
+    queue.edit()
+
+    active.resolve('clean')
+    await first
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenLastCalledWith('automatic', expect.any(AbortSignal))
+    await vi.runOnlyPendingTimersAsync()
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('schedules another pass when the completed pass reports pending data', async () => {
+    const run = vi.fn<Run>().mockResolvedValueOnce('pending').mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    await queue.request('manual')
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenLastCalledWith('automatic', expect.any(AbortSignal))
+  })
+
+  it('backs off on transient failures even if the workspace is edited', async () => {
+    const run = vi.fn<Run>().mockResolvedValueOnce('retry').mockResolvedValueOnce('retry').mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    await queue.request('manual')
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(run).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledTimes(2)
+
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(run).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledTimes(3)
+
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(run).toHaveBeenCalledTimes(4)
+  })
+
+  it('limits foreground requests and keeps an existing edit timer', async () => {
+    const run = vi.fn<Run>().mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(9_000)
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(1_000)
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(499)
+    expect(run).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('pauses background work until explicitly requested after a permanent failure', async () => {
+    const run = vi.fn<Run>().mockResolvedValueOnce('paused').mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    await queue.request()
+    queue.edit()
+    await vi.advanceTimersByTimeAsync(30_000)
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    await queue.request('reconnect')
+    expect(run).toHaveBeenLastCalledWith('reconnect', expect.any(AbortSignal))
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears timers and aborts an active pass when stopped', async () => {
+    const active = deferredOutcome()
+    const run = vi.fn<Run>().mockReturnValueOnce(active.promise).mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    queue.edit()
+    queue.stop()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(run).not.toHaveBeenCalled()
+
+    const first = queue.request('manual')
+    await vi.advanceTimersByTimeAsync(0)
+    const [, signal] = run.mock.calls[0]
+    queue.stop()
+    expect(signal.aborted).toBe(true)
+    active.resolve('retry')
+    await first
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    await queue.request('manual')
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+})

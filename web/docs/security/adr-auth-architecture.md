@@ -28,6 +28,9 @@ Use Vercel serverless functions as a small backend-for-frontend for Google Drive
 - Mutating API methods require same-origin requests.
 - Sensitive API and OAuth responses use `Cache-Control: no-store`.
 - Sync uploads and downloads are capped at 2 MiB and validated for schema, types, string lengths, and entity counts.
+- The sync endpoint advertises protocol 2 on reads. The browser includes its bound Google subject, the file ID and revision it read, or an explicit missing-file precondition. The server resolves the file from the account's own Drive app data and compares the subject with the authenticated session before refreshing Google access.
+- An existing workspace update compares the observed Drive version and uses a strong Drive ETag with `If-Match`. Stale reads produce a conflict. Uploads from cached bundles that lack preconditions require a browser reload.
+- A corrupt file is replaceable only after the browser explicitly requests replacement of the same invalid file revision. A newer schema or oversized file is protected from replacement.
 - Auth and sync endpoints are rate-limited by IP and, where available, an opaque hash of the encrypted session cookie.
 - Disconnect revokes the refresh token when possible and clears auth cookies.
 - Sign-out completes a final upload before clearing the account-bound browser cache; it never deletes the remote workspace.
@@ -50,6 +53,7 @@ Use Vercel serverless functions as a small backend-for-frontend for Google Drive
 - Returning users should no longer need a prompt on refresh/reopen while their backend session remains valid.
 - A browser cache cannot merge into a different Google subject identifier.
 - Vercel is now part of the sync trust boundary.
+- Drive does not impose a unique filename in app data. Browser sync checks the canonical file before and after creation. Concurrent first syncs can leave duplicate files, which are retained. Android and web select the newest modification time, with descending file ID as the tie breaker.
 - If `EMBERLIST_AUTH_SECRET` rotates, existing web sync sessions are invalidated and users must reconnect Google Drive.
 - Without the optional Upstash settings, rate limits use a bounded in-memory fallback. This protects each warm serverless instance, but counters do not survive cold starts and are not shared across instances. Platform-level WAF/rate limiting remains recommended for broad launch.
 - If the distributed rate-limit store is temporarily unavailable, the endpoint falls back to its warm-instance counter so sync availability is preserved.

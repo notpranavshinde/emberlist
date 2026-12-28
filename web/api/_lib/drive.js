@@ -1,39 +1,56 @@
-import { refreshAccessToken, requireSession, throwGoogleError } from './auth.js';
-import { MAX_SYNC_BODY_BYTES, validateSyncPayload } from './sync-payload.js';
+import { throwGoogleError } from './auth.js';
+import { MAX_SYNC_BODY_BYTES, SYNC_SCHEMA_VERSION, validateSyncPayload } from './sync-payload.js';
 
 const SYNC_FILE_NAME = 'emberlist_sync.json';
 
-export async function getAccessTokenForRequest(req) {
-  const session = requireSession(req);
-  return refreshAccessToken(session.refreshToken);
-}
-
-export async function downloadSyncPayload(accessToken) {
+export async function downloadSyncPayload(accessToken, expected = null) {
   const fileId = await findSyncFileId(accessToken);
+  if (expected && expected.fileId !== fileId) throwRevisionConflict();
   if (!fileId) {
     return { fileId: null, payload: null, etag: null };
   }
 
   const metadata = await getDriveFileMetadata(fileId, accessToken);
-  if (!metadata?.version) {
-    return { fileId: null, payload: null, etag: null };
+  if (!metadata) throwRevisionConflict();
+  const etag = getDriveRevision(metadata);
+  if (!etag) {
+    const error = new Error('Google Drive did not return the workspace revision.');
+    error.statusCode = 502;
+    error.code = 'drive_precondition_unavailable';
+    throw error;
   }
+  if (expected && expected.etag !== etag) throwRevisionConflict();
 
   const response = await driveFetch(
     `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
     accessToken,
   );
-  if (response.status === 404) {
-    return { fileId: null, payload: null, etag: null };
-  }
+  if (response.status === 404) throwRevisionConflict();
   if (!response.ok) {
     await throwDriveError('download sync payload', response);
   }
-  return {
-    fileId,
-    payload: await readDriveSyncPayload(response),
-    etag: `version:${metadata.version}`,
-  };
+  let payload;
+  let invalidPayload;
+  try {
+    payload = await readDriveSyncPayload(response);
+  } catch (error) {
+    if (error?.code !== 'drive_payload_invalid') throw error;
+    invalidPayload = error;
+  }
+  // Drive's v3 media response does not expose the file version.
+  if (etag !== getDriveRevision(await getDriveFileMetadata(fileId, accessToken))) throwRevisionConflict();
+  if (invalidPayload) {
+    invalidPayload.fileId = fileId;
+    invalidPayload.etag = etag;
+    throw invalidPayload;
+  }
+  return { fileId, payload, etag };
+}
+
+export function getDriveRevision(file) {
+  return typeof file?.version === 'string' && /^\d+$/.test(file.version)
+    ? `version:${file.version}`
+    : null;
 }
 
 async function getDriveFileMetadata(fileId, accessToken) {
@@ -49,7 +66,7 @@ async function getDriveFileMetadata(fileId, accessToken) {
 export async function readDriveSyncPayload(response) {
   const declaredLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_SYNC_BODY_BYTES) {
-    throwInvalidDrivePayload(`Drive sync file exceeds the ${MAX_SYNC_BODY_BYTES}-byte limit.`);
+    throwInvalidDrivePayload(`Drive sync file exceeds the ${MAX_SYNC_BODY_BYTES}-byte limit.`, 'drive_payload_too_large');
   }
 
   const chunks = [];
@@ -59,7 +76,7 @@ export async function readDriveSyncPayload(response) {
     const buffer = Buffer.from(chunk);
     size += buffer.length;
     if (size > MAX_SYNC_BODY_BYTES) {
-      throwInvalidDrivePayload(`Drive sync file exceeds the ${MAX_SYNC_BODY_BYTES}-byte limit.`);
+      throwInvalidDrivePayload(`Drive sync file exceeds the ${MAX_SYNC_BODY_BYTES}-byte limit.`, 'drive_payload_too_large');
     }
     chunks.push(buffer);
   }
@@ -69,6 +86,9 @@ export async function readDriveSyncPayload(response) {
     payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     throwInvalidDrivePayload('Drive sync file must contain valid JSON.');
+  }
+  if (typeof payload?.schemaVersion === 'number' && payload.schemaVersion > SYNC_SCHEMA_VERSION) {
+    throwInvalidDrivePayload('The cloud workspace was saved by a newer version of Emberlist.', 'drive_schema_unsupported');
   }
   try {
     validateSyncPayload(payload);
@@ -80,17 +100,36 @@ export async function readDriveSyncPayload(response) {
   return payload;
 }
 
-export async function uploadSyncPayload(accessToken, payload, options = {}) {
-  const fileId = options.fileId === undefined
-    ? await findSyncFileId(accessToken)
-    : options.fileId;
-  if (fileId && options.ifMatch) {
-    return uploadSyncPayloadConditionally(accessToken, fileId, payload, options.ifMatch);
+export async function writeBrowserSyncPayload(accessToken, payload, { fileId, revision, replaceInvalid }) {
+  if (revision === 'missing') {
+    if (await findSyncFileId(accessToken)) throwRevisionConflict();
+    const created = await uploadSyncPayload(accessToken, payload, { fileId: null });
+    if (!created?.id || !getDriveRevision(created)) throwCommitRevisionUnavailable();
+    if (created.id !== await findSyncFileId(accessToken)) throwRevisionConflict();
+    return created;
+  }
+
+  try {
+    await downloadSyncPayload(accessToken, { fileId, etag: revision });
+    if (replaceInvalid) throwRevisionConflict();
+  } catch (error) {
+    if (!replaceInvalid || error?.code !== 'drive_payload_invalid') throw error;
+  }
+  if (fileId !== await findSyncFileId(accessToken)) throwRevisionConflict();
+  const uploaded = await uploadSyncPayload(accessToken, payload, { fileId, ifMatch: revision });
+  if (uploaded?.id !== fileId || !getDriveRevision(uploaded)) throwCommitRevisionUnavailable();
+  return uploaded;
+}
+
+export async function uploadSyncPayload(accessToken, payload, { fileId, ifMatch }) {
+  if (fileId) {
+    if (!ifMatch) throwRevisionConflict();
+    return uploadSyncPayloadConditionally(accessToken, fileId, payload, ifMatch);
   }
   const metadata = {
     name: SYNC_FILE_NAME,
     mimeType: 'application/json',
-    ...(fileId ? {} : { parents: ['appDataFolder'] }),
+    parents: ['appDataFolder'],
   };
   const boundary = 'emberlist_sync_boundary';
   const body = [
@@ -106,18 +145,16 @@ export async function uploadSyncPayload(accessToken, payload, options = {}) {
     '',
   ].join('\r\n');
 
-  const url = fileId
-    ? `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=multipart&fields=id%2Cversion`
-    : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id%2Cversion';
+  const url = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id%2Cversion';
   const response = await uploadFetch(url, accessToken, {
-    method: fileId ? 'PATCH' : 'POST',
+    method: 'POST',
     headers: {
       'Content-Type': `multipart/related; boundary=${boundary}`,
     },
     body,
   });
   if (!response.ok) {
-    if (response.status === 412) {
+    if (response.status === 409 || response.status === 412) {
       throwRevisionConflict();
     }
     await throwUploadError('upload sync payload', response);
@@ -134,8 +171,8 @@ async function uploadSyncPayloadConditionally(accessToken, fileId, payload, ifMa
   if (response.status === 404) throwRevisionConflict();
   if (!response.ok) await throwDriveError('read sync payload precondition', response);
   const current = await response.json();
-  if (ifMatch !== `version:${current.version}`) throwRevisionConflict();
-  if (typeof current.etag !== 'string' || !current.etag) {
+  if (ifMatch !== getDriveRevision(current)) throwRevisionConflict();
+  if (typeof current.etag !== 'string' || !current.etag || current.etag.trim() === '*' || /^W\//i.test(current.etag)) {
     const error = new Error('Google Drive did not return the ETag required for a conditional update.');
     error.statusCode = 502;
     error.code = 'drive_precondition_unavailable';
@@ -154,7 +191,7 @@ async function uploadSyncPayloadConditionally(accessToken, fileId, payload, ifMa
       body: JSON.stringify(payload),
     },
   );
-  if (upload.status === 412) throwRevisionConflict();
+  if ([404, 409, 412].includes(upload.status)) throwRevisionConflict();
   if (!upload.ok) await throwUploadError('conditionally upload sync payload', upload);
   return readUploadResult(upload);
 }
@@ -167,33 +204,30 @@ function throwRevisionConflict() {
 }
 
 async function findSyncFileId(accessToken) {
-  const ids = await findSyncFileIds(accessToken);
-  return ids[0] ?? null;
-}
-
-async function findSyncFileIds(accessToken) {
   const params = new URLSearchParams({
     spaces: 'appDataFolder',
-    fields: 'files(id,modifiedTime)',
+    fields: 'nextPageToken,files(id,modifiedTime)',
     q: `name = '${SYNC_FILE_NAME}' and trashed = false`,
   });
-  const response = await driveFetch(
-    `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
-    accessToken,
-  );
-  if (!response.ok) {
-    await throwDriveError('query sync payload', response);
-  }
-  const body = await response.json();
-  return (body.files ?? [])
-    .filter((file) => typeof file.id === 'string' && file.id.length > 0)
-    .sort((left, right) => {
-      const leftTime = parseDriveModifiedTime(left.modifiedTime);
-      const rightTime = parseDriveModifiedTime(right.modifiedTime);
-      if (leftTime !== rightTime) return rightTime - leftTime;
-      return right.id.localeCompare(left.id);
-    })
-    .map((file) => file.id);
+  let canonical = null;
+  do {
+    const response = await driveFetch(
+      `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
+      accessToken,
+    );
+    if (!response.ok) await throwDriveError('query sync payload', response);
+    const body = await response.json();
+    for (const file of body.files ?? []) {
+      if (typeof file.id !== 'string' || !file.id) continue;
+      const time = parseDriveModifiedTime(file.modifiedTime);
+      if (!canonical || time > canonical.time || (time === canonical.time && file.id > canonical.id)) {
+        canonical = { id: file.id, time };
+      }
+    }
+    if (!body.nextPageToken) break;
+    params.set('pageToken', body.nextPageToken);
+  } while (true);
+  return canonical?.id ?? null;
 }
 
 async function driveFetch(url, accessToken, init = {}) {
@@ -236,6 +270,12 @@ function commitUncertain(error) {
   return result;
 }
 
+function throwCommitRevisionUnavailable() {
+  const error = new Error('Google Drive did not return the committed workspace revision.');
+  error.statusCode = 502;
+  throw commitUncertain(error);
+}
+
 async function throwDriveError(action, response) {
   let body = {};
   try {
@@ -252,8 +292,9 @@ function parseDriveModifiedTime(value) {
   return Number.isNaN(parsed) ? Number.MIN_SAFE_INTEGER : parsed;
 }
 
-function throwInvalidDrivePayload(message) {
+function throwInvalidDrivePayload(message, code = 'drive_payload_invalid') {
   const error = new Error(message);
   error.statusCode = 502;
+  error.code = code;
   throw error;
 }

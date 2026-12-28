@@ -1,234 +1,181 @@
-import type { SyncPayload } from '../types/sync';
-import { assertSupportedSyncPayload, ensureSyncPayload } from './syncPayload';
-import { SyncEngine } from './syncEngine';
-import { db } from './db';
+import type { SyncPayload } from '../types/sync'
+import { db, sameBinding, WorkspaceBindingChangedError, type AccountBinding } from './db'
+import { assertSupportedSyncPayload, ensureSyncPayload } from './syncPayload'
+import { reconcileLocalPersistPayload } from './localSync'
+import { sameWorkspace } from './workspaceContent'
 
-export type RedirectAuthCompletion = {
-    handled: boolean;
-    session?: CloudSession | null;
-    error?: Error;
-};
+export type CloudSession = Pick<AccountBinding, 'accountId' | 'name' | 'email'>
+type Revision = { fileId: string, etag: string }
+type ResponseBody = Record<string, unknown>
+const endpoint = '/api/drive/sync-file'
 
-export type CloudSession = {
-    accountId: string;
-    email: string | null;
-    name: string | null;
-};
+export class SyncError extends Error {
+  readonly code: string
+  readonly retry: boolean
+  readonly invalidFile?: Revision
 
-export type SyncOptions = {
-    interactiveAuth?: boolean;
-};
+  constructor(message: string, code = 'invalid_response', retry = false, invalidFile?: Revision) {
+    super(message)
+    this.code = code
+    this.retry = retry
+    this.invalidFile = invalidFile
+  }
+}
 
-export type CloudSyncService = {
-    init: () => Promise<void>;
-    login: (interactive?: boolean) => Promise<CloudSession>;
-    sync: (options?: SyncOptions) => Promise<SyncPayload>;
-    replaceCorruptRemoteWithLocal: () => Promise<SyncPayload>;
-    disconnect: () => Promise<void>;
-    getSession: () => CloudSession | null;
-    completeRedirectLoginIfPresent: () => Promise<RedirectAuthCompletion>;
-    hasActiveSession: () => boolean;
-};
+function revision(body: ResponseBody): Revision {
+  const { fileId, etag } = body
+  if (typeof fileId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(fileId) ||
+      typeof etag !== 'string' || !/^version:\d+$/.test(etag)) {
+    throw new SyncError('Google Drive did not confirm the workspace revision.')
+  }
+  return { fileId, etag }
+}
 
-type BackendRemotePayloadResponse = {
-    fileId: string | null;
-    payload: unknown;
-};
-
-type BackendSessionResponse = {
-    authenticated: boolean;
-    session: CloudSession | null;
-};
-
-export function createCloudSyncService(): CloudSyncService {
-    return new BackendDriveSyncService();
+async function request(url: string, signal: AbortSignal, init: RequestInit = {}): Promise<ResponseBody> {
+  const timeout = AbortSignal.timeout(45_000)
+  let response: Response
+  let body: ResponseBody
+  try {
+    response = await fetch(url, {
+      ...init, credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.any([signal, timeout]),
+    })
+    body = await response.json().catch(error => {
+      if (timeout.aborted || error instanceof TypeError) throw error
+      return null
+    })
+  } catch {
+    signal.throwIfAborted()
+    throw new SyncError(timeout.aborted ? 'Drive sync timed out.' : 'Network unavailable. Changes are saved locally.', 'network', true)
+  }
+  signal.throwIfAborted()
+  if (!response.ok) {
+    const code = response.status === 401 ? 'signed_out' :
+      typeof body?.error === 'string' ? body.error : 'request_failed'
+    const message = typeof body?.message === 'string' ? body.message :
+      code === 'signed_out' ? 'Sign in again to sync your changes.' : `Google Drive request failed (${response.status}).`
+    const invalidFile = response.status === 422 && body?.protocol === 2 && code === 'drive_payload_invalid'
+      ? revision(body) : undefined
+    const retry = response.status >= 500 || [408, 429].includes(response.status) || code === 'revision_conflict'
+    throw new SyncError(normalizeCloudSyncErrorMessage(message), code, retry, invalidFile)
+  }
+  if (!body || typeof body !== 'object') throw new SyncError('The server returned an unreadable response.')
+  if (url === endpoint && body.protocol !== 2) {
+    throw new SyncError('Reload Emberlist to use a compatible version of Drive sync.')
+  }
+  return body
 }
 
 export function buildBackendAuthStartUrl(returnTo: string): string {
-    return `/api/auth/google/start?returnTo=${encodeURIComponent(returnTo)}`;
+  return `/api/auth/google/start?returnTo=${encodeURIComponent(returnTo)}`
 }
 
 export function normalizeCloudSyncErrorMessage(message: string): string {
-    if (message.toLowerCase().includes('drive storage quota has been exceeded')) {
-        return 'Google Drive is out of storage. Free up space in that Google account, then try syncing again. Your changes remain saved in this browser.';
-    }
+  if (message.toLowerCase().includes('drive storage quota has been exceeded')) {
+    return 'Google Drive is out of storage. Free up space in that Google account, then try syncing again. Your changes remain saved in this browser.'
+  }
 
-    if (message.includes('insufficientPermissions')) {
-        return 'Google sign-in finished, but Drive access was not granted. Try again and check the final box that allows Emberlist to access its own configuration data in Google Drive.';
-    }
+  if (message.includes('insufficientPermissions')) {
+    return 'Google sign-in finished, but Drive access was not granted. Try again and check the final box that allows Emberlist to access its own configuration data in Google Drive.'
+  }
 
-    if (message.includes('popup_failed_to_open')) {
-        return 'Google sign-in was blocked by the browser. Allow popups for Emberlist or try again from a browser that permits the Google sign-in window.';
-    }
+  if (message.includes('popup_failed_to_open')) {
+    return 'Google sign-in was blocked by the browser. Allow popups for Emberlist or try again from a browser that permits the Google sign-in window.'
+  }
 
-    if (message.includes('popup_closed')) {
-        return 'Google sign-in was closed before it finished. Try again and keep the Google window open until you return to Emberlist.';
-    }
+  if (message.includes('popup_closed')) {
+    return 'Google sign-in was closed before it finished. Try again and keep the Google window open until you return to Emberlist.'
+  }
 
-    return message;
+  return message
 }
 
-export class BackendDriveSyncService implements CloudSyncService {
-    private session: CloudSession | null = null;
-    private readonly syncEngine = new SyncEngine();
-    private syncInFlight: Promise<SyncPayload> | null = null;
+export function beginLogin() {
+  const { pathname, search, hash } = window.location
+  window.location.assign(buildBackendAuthStartUrl(pathname + search + (hash || '#/today')))
+}
 
-    async init() {
-        await this.refreshSession();
+export function consumeLoginMarker() {
+  const [path, query] = window.location.hash.split('?')
+  const params = new URLSearchParams(query)
+  if (params.get('googleAuth') !== 'connected') return
+  params.delete('googleAuth')
+  window.history.replaceState(null, '', path + (params.size ? '?' + params : ''))
+}
+
+export async function getSession(signal: AbortSignal): Promise<CloudSession | null> {
+  const body = await request('/api/auth/session', signal)
+  if (body.authenticated === false) return null
+  const session = body.session as Partial<CloudSession> | null
+  if (body.authenticated !== true || !session || typeof session.accountId !== 'string' || !session.accountId) {
+    throw new SyncError('Google sign-in could not be verified.')
+  }
+  return {
+    accountId: session.accountId,
+    email: typeof session.email === 'string' ? session.email : null,
+    name: typeof session.name === 'string' ? session.name : null,
+  }
+}
+
+export async function disconnect(signal: AbortSignal) {
+  const result = await request('/api/auth/google/logout', signal, { method: 'POST' })
+  if (result.ok !== true) throw new SyncError('Sign-out could not be confirmed.')
+}
+
+async function readRemote(accountId: string, signal: AbortSignal) {
+  const body = await request(endpoint, signal, { headers: { 'x-emberlist-account-id': accountId } })
+  if (body.payload === null && body.fileId === null && body.etag === null) return null
+  return {
+    revision: revision(body),
+    payload: assertSupportedSyncPayload(ensureSyncPayload(body.payload, 'Google Drive workspace'), 'Google Drive workspace'),
+  }
+}
+
+async function upload(session: CloudSession, payload: SyncPayload, expected: Revision | null,
+                      replace: boolean, signal: AbortSignal) {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-emberlist-account-id': session.accountId,
+    'x-emberlist-revision': expected?.etag ?? 'missing',
+  }
+  if (expected) headers['x-emberlist-file-id'] = expected.fileId
+  if (replace) headers['x-emberlist-replace-invalid'] = 'true'
+  const result = await request(endpoint, signal, { method: 'PUT', headers, body: JSON.stringify(payload) })
+  const confirmed = revision(result)
+  if (result.ok !== true || (expected && confirmed.fileId !== expected.fileId)) {
+    throw new SyncError('Google Drive did not confirm this upload.')
+  }
+}
+
+// One pass owns a fixed account. Conflicts restart the entire read/merge/write
+// sequence. A user-approved repair applies only to that exact unreadable version.
+export async function syncWorkspace(session: CloudSession, binding: AccountBinding | null,
+                                    signal: AbortSignal, replace?: Revision) {
+  if (binding && binding.accountId !== session.accountId) {
+    throw new SyncError('A different Google account owns this browser cache.', 'account_mismatch')
+  }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const remote = replace ? null : await readRemote(session.accountId, signal)
+      const { payload, metadata } = await db.readSnapshot()
+      signal.throwIfAborted()
+      if (!sameBinding(binding, metadata.binding)) throw new WorkspaceBindingChangedError()
+      assertSupportedSyncPayload(payload, 'Local workspace')
+      if (replace && !payload.projects.length && !payload.sections.length && !payload.tasks.length &&
+          !payload.reminders.length && !payload.locations.length) {
+        throw new SyncError('This browser has no cached workspace to restore.')
+      }
+      const merged = reconcileLocalPersistPayload(payload, remote?.payload ?? payload)
+      if (!remote || !sameWorkspace(merged.payload, remote.payload)) {
+        await upload(session, merged.payload, replace ?? remote?.revision ?? null, !!replace, signal)
+      }
+      signal.throwIfAborted()
+      const snapshot = await db.commitSnapshot(merged.payload, {
+        dirty: false, expectedBinding: binding, uploadedGeneration: metadata.mutationGeneration,
+        bind: binding ?? { ...session, boundAt: Date.now(), initialSyncCompleted: true },
+      })
+      return { ...merged, ...snapshot }
+    } catch (error) {
+      if (replace || attempt >= 3 || !(error instanceof SyncError) || error.code !== 'revision_conflict') throw error
     }
-
-    async login(interactive: boolean = true) {
-        if (this.session) return this.session;
-        const session = await this.refreshSession();
-        if (session) return session;
-        if (!interactive) {
-            throw new Error('Google Drive sign-in is required in this browser.');
-        }
-
-        const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash || '#/today'}`;
-        window.location.assign(buildBackendAuthStartUrl(returnTo));
-        return new Promise<CloudSession>(() => {});
-    }
-
-    async sync(options: SyncOptions = {}) {
-        if (this.syncInFlight) return this.syncInFlight;
-        const syncPromise = this.performSync(options);
-        this.syncInFlight = syncPromise;
-        try {
-            return await syncPromise;
-        } finally {
-            if (this.syncInFlight === syncPromise) this.syncInFlight = null;
-        }
-    }
-
-    async disconnect() {
-        await this.backendFetch('/api/auth/google/logout', { method: 'POST' });
-        this.session = null;
-    }
-
-    async replaceCorruptRemoteWithLocal(): Promise<SyncPayload> {
-        const session = await this.login(true);
-        const metadata = await db.getWorkspaceMetadata();
-        if (metadata.binding && metadata.binding.accountId !== session.accountId) {
-            throw new Error('A different Google account owns this browser cache.');
-        }
-        const localPayload = await db.getPayload();
-        await this.backendFetch('/api/drive/sync-file', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(localPayload),
-        });
-        await db.markUploaded(metadata.mutationGeneration);
-        return localPayload;
-    }
-
-    getSession(): CloudSession | null {
-        return this.session;
-    }
-
-    async completeRedirectLoginIfPresent(): Promise<RedirectAuthCompletion> {
-        if (!this.consumeBackendAuthCompletionMarker()) return { handled: false };
-        try {
-            const session = await this.refreshSession();
-            return session ? { handled: true, session } : { handled: false };
-        } catch (error) {
-            return {
-                handled: true,
-                error: error instanceof Error ? error : new Error('Google sign-in could not be completed.'),
-            };
-        }
-    }
-
-    hasActiveSession(): boolean {
-        return Boolean(this.session);
-    }
-
-    private async performSync(options: SyncOptions = {}) {
-        const session = await this.login(options.interactiveAuth ?? true);
-        const metadataBeforeSync = await db.getWorkspaceMetadata();
-        if (metadataBeforeSync.binding && metadataBeforeSync.binding.accountId !== session.accountId) {
-            throw new Error('A different Google account owns this browser cache.');
-        }
-        const response = await this.backendFetch('/api/drive/sync-file');
-        const remote = (await response.json()) as BackendRemotePayloadResponse;
-        let remotePayload: SyncPayload | null = null;
-
-        if (remote.payload) {
-            try {
-                remotePayload = assertSupportedSyncPayload(
-                    ensureSyncPayload(remote.payload, 'Google Drive workspace'),
-                    'Google Drive workspace',
-                );
-            } catch (error) {
-                if (error instanceof Error && error.message.includes('newer app version')) throw error;
-                throw new Error(
-                    'Google Drive workspace is invalid or corrupted. Local cached data was not changed.',
-                );
-            }
-        }
-
-        const localPayload = await db.getPayload();
-        const finalPayload = remotePayload
-            ? this.syncEngine.mergePayloads(localPayload, remotePayload)
-            : localPayload;
-
-        await this.backendFetch('/api/drive/sync-file', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(finalPayload),
-        });
-        await db.markUploaded(metadataBeforeSync.mutationGeneration);
-        return finalPayload;
-    }
-
-    private async refreshSession(): Promise<CloudSession | null> {
-        const response = await this.backendFetch('/api/auth/session', {}, false);
-        if (!response.ok) {
-            throw new Error(`Google session check failed (${response.status}).`);
-        }
-        const body = (await response.json()) as BackendSessionResponse;
-        this.session = body.authenticated ? body.session : null;
-        return this.session;
-    }
-
-    private async backendFetch(
-        input: string,
-        init: RequestInit = {},
-        requireOk: boolean = true,
-    ): Promise<Response> {
-        const response = await fetch(input, {
-            ...init,
-            credentials: 'same-origin',
-            headers: { ...init.headers },
-        });
-        if (requireOk && !response.ok) {
-            throw new Error(await this.buildBackendError(response));
-        }
-        return response;
-    }
-
-    private async buildBackendError(response: Response): Promise<string> {
-        const fallback = `Google Drive request failed (${response.status})`;
-        try {
-            const body = await response.json() as { message?: string };
-            return body.message ? `${fallback} - ${body.message}` : fallback;
-        } catch {
-            return fallback;
-        }
-    }
-
-    private consumeBackendAuthCompletionMarker(): boolean {
-        const hash = window.location.hash || '';
-        const [path, query = ''] = hash.split('?');
-        const params = new URLSearchParams(query);
-        if (params.get('googleAuth') !== 'connected') return false;
-        params.delete('googleAuth');
-        const nextQuery = params.toString();
-        window.history.replaceState(
-            null,
-            '',
-            `${window.location.pathname}${window.location.search}${path}${nextQuery ? `?${nextQuery}` : ''}`,
-        );
-        return true;
-    }
+  }
 }

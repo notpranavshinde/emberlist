@@ -1,3 +1,4 @@
+import { sameEntity } from './workspaceContent';
 import type { Project, Section, Task, Reminder, Location, SyncPayload } from '../types/sync';
 
 type Syncable = Project | Section | Task | Reminder | Location;
@@ -158,13 +159,23 @@ export class SyncEngine {
             return left.updatedAt > right.updatedAt ? left : right;
         }
 
-        const leftDeleted = !!left.deletedAt;
-        const rightDeleted = !!right.deletedAt;
+        const leftDeleted = left.deletedAt != null;
+        const rightDeleted = right.deletedAt != null;
         if (leftDeleted !== rightDeleted) {
             return leftDeleted ? left : right;
         }
 
-        // Stable tie-break using JSON string comparison
-        return JSON.stringify(left) >= JSON.stringify(right) ? left : right;
+        // Match Android's SyncManager. Field order in the wire JSON is immaterial.
+        if (sameEntity(left, right)) return left;
+        const fields = [...new Set([...Object.keys(left), ...Object.keys(right)])].sort() as (keyof T)[];
+        for (const key of fields) {
+            const a = left[key] ?? null;
+            const b = right[key] ?? null;
+            if (a === b) continue;
+            if (a === null) return right;
+            if (b === null) return left;
+            return a > b ? left : right;
+        }
+        return left;
     }
 }

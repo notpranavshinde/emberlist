@@ -1,4 +1,5 @@
 export const MAX_SYNC_BODY_BYTES = 2 * 1024 * 1024;
+export const SYNC_SCHEMA_VERSION = 1;
 
 const MAX_ENTITY_COUNT = 20_000;
 const MAX_COLLECTION_COUNT = 10_000;
@@ -14,7 +15,7 @@ const viewPreferences = ['LIST', 'BOARD'];
 
 export function validateSyncPayload(input) {
   const payload = object(input, 'Sync payload');
-  integer(payload.schemaVersion, 'Sync payload.schemaVersion', { min: 1, max: 1 });
+  integer(payload.schemaVersion, 'Sync payload.schemaVersion', { min: SYNC_SCHEMA_VERSION, max: SYNC_SCHEMA_VERSION });
   number(payload.exportedAt, 'Sync payload.exportedAt');
   string(payload.deviceId, 'Sync payload.deviceId', MAX_ID_LENGTH);
   string(payload.payloadId, 'Sync payload.payloadId', MAX_ID_LENGTH);

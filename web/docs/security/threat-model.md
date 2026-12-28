@@ -48,11 +48,12 @@
 - Sync file scope limited to `drive.appdata`.
 - Workspace routes are blocked until a backend Google session is present.
 - IndexedDB workspace data is bound to the stable Google subject identifier; a mismatched account is rejected before merge.
+- The browser sync API checks the bound Google subject against the current session, resolves the canonical file from that account's Drive app data, and protects writes with the observed Drive revision and a strong ETag. Explicit corrupt-file recovery is limited to the still-invalid revision it offered for recovery. Unknown newer schemas and oversized files remain protected.
 - Sign-out requires a final sync, then clears workspace storage without deleting the remote Drive file.
 - Public MCP clients use exact registered redirects, mandatory S256 PKCE, exact resource matching, one-time five-minute codes, and Codex's server-specific callback path for authorization-server mix-up protection.
 - Access tokens expire after one hour; refresh tokens rotate, expire after 90 days, and trigger grant revocation on reuse; grants have a one-year absolute expiry.
 - Google refresh tokens are encrypted with a dedicated MCP secret. Access/refresh tokens are hashed and task payloads, raw arguments, titles, and bearer tokens are excluded from storage and logs.
-- Every write requires a mutation ID. Only request hashes and result identifiers are retained for 24-hour replay protection.
+- Every MCP write requires a mutation ID. Only request hashes and result identifiers are retained for 24-hour replay protection.
 - Semantic writes bind the observed Drive version to a strong ETag `If-Match` update with bounded retries; raw merge reloads on conflict; exact replacement fails on a stale revision and validates the supplied payload without repair.
 - Workspace payloads are limited to 2 MiB. Structured tools omit quick-add parsing and geocoding.
 - Users can inspect and immediately revoke connected clients in Settings. Revocation deletes the MCP grant without revoking the Google token shared with web sync.

@@ -1,10 +1,12 @@
 import {
   createContext,
+  useCallback,
   useContext,
   lazy,
   Suspense,
   useDeferredValue,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -30,6 +32,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
+  CloudAlert,
+  CloudOff,
+  CloudUpload,
   CircleSlash,
   Bell,
   Flag,
@@ -81,12 +86,7 @@ import {
   resolveBannerAutoDismissMs,
   shouldDismissBannerOnNavigation,
 } from "./lib/banner";
-import {
-  AUTO_SYNC_DEBOUNCE_MS,
-  resolveDebouncedSyncDelay,
-  shouldRunActivationSync,
-  shouldRunConnectivityRegainSync,
-} from "./lib/autoSync";
+import { WorkspaceSync, type SyncNotice } from "./lib/workspaceSync";
 import {
   appendActivityEntry,
   buildTaskTimeline,
@@ -96,8 +96,6 @@ import {
   extractBulkQuickAddLines,
   shouldPromptBulkQuickAdd,
 } from "./lib/bulkQuickAdd";
-import { db, type AccountBinding } from "./lib/db";
-import { reconcileLocalPersistPayload } from "./lib/localSync";
 import {
   completeOnboarding,
   createActiveOnboardingState,
@@ -137,13 +135,7 @@ import {
   type ReminderEditorDraft,
   type RecurrencePreset,
 } from "./lib/taskEditing";
-import {
-  createCloudSyncService,
-  normalizeCloudSyncErrorMessage,
-  type CloudSession,
-  type CloudSyncService,
-  type RedirectAuthCompletion,
-} from "./lib/syncService";
+import type { CloudSession } from "./lib/syncService";
 import {
   formatClock,
   formatDateTimeValue,
@@ -200,7 +192,6 @@ import {
   moveTasksToProject,
   postponeTasks,
   promoteSubtask,
-  repairRecurringTasks,
   reorderTask,
   reparentTaskAsSubtask,
   rescheduleTasksToDate,
@@ -238,8 +229,6 @@ const SEARCH_FILTERS: Array<{ label: string; value: SearchFilter }> = [
   { label: "Archived", value: "ARCHIVED" },
 ];
 
-type BootState = "loading" | "ready" | "error";
-type SyncMode = "google_drive";
 type Banner = {
   id: number;
   tone: "success" | "error" | "info";
@@ -262,12 +251,6 @@ type McpGrant = {
 };
 type FocusedTaskActionMode = "reschedule" | "move" | "priority" | "delete";
 type QuickAddSubmitMode = "close" | "continue";
-type CloudSyncOutcome =
-  | { status: "success"; payload: SyncPayload }
-  | { status: "cancelled" }
-  | { status: "skipped" }
-  | { status: "error"; message: string };
-
 let activeDraggedTaskId: string | null = null;
 
 function isPublicMarketingPath(pathname: string) {
@@ -280,14 +263,16 @@ function isPublicMarketingPath(pathname: string) {
 }
 
 function App() {
-  const [payload, setPayload] = useState<SyncPayload | null>(null);
-  const [bootState, setBootState] = useState<BootState>("loading");
-  const [bootError, setBootError] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [isOnline, setIsOnline] = useState(() =>
-    typeof navigator === "undefined" ? true : navigator.onLine,
-  );
-  const [hasPendingLocalChanges, setHasPendingLocalChanges] = useState(false);
+  const [sync] = useState(() => new WorkspaceSync());
+  const {
+    snapshot, bootState, bootError, isSyncing, isOnline, lastCloudSyncAt,
+    session: cloudSession, lastSyncError, invalidFile,
+  } = useSyncExternalStore(sync.subscribe, sync.getSnapshot);
+  const payload = snapshot?.payload ?? null;
+  const workspaceBinding = snapshot?.metadata.binding ?? null;
+  const accountMismatch = workspaceBinding && cloudSession &&
+    workspaceBinding.accountId !== cloudSession.accountId ? cloudSession : null;
+  const hasPendingLocalChanges = snapshot?.metadata.mutationGeneration !== snapshot?.metadata.uploadedGeneration;
   const [isResettingCache, setIsResettingCache] = useState(false);
   const [banner, setBanner] = useState<Banner | null>(null);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
@@ -311,18 +296,6 @@ function App() {
       getDefaultWebDisplayPreferences().use24HourTime,
     ),
   );
-  const autoSyncEnabled = true;
-  const syncMode: SyncMode = "google_drive";
-  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<number | null>(() =>
-    readStoredNumber("emberlist.lastCloudSyncAt"),
-  );
-  const [cloudSession, setCloudSession] = useState<CloudSession | null>(() =>
-    readStoredCloudSession(),
-  );
-  const [workspaceBinding, setWorkspaceBinding] =
-    useState<AccountBinding | null>(null);
-  const [accountMismatch, setAccountMismatch] = useState<CloudSession | null>(null);
-  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [activityEntries, setActivityEntries] = useState<ActivityEntry[]>(() =>
     readStoredActivityEntries(),
   );
@@ -333,27 +306,6 @@ function App() {
   );
   const [isCloudConnectDialogOpen, setIsCloudConnectDialogOpen] =
     useState(false);
-  const [redirectAuthCompletion, setRedirectAuthCompletion] =
-    useState<RedirectAuthCompletion | null>(null);
-
-  const payloadRef = useRef<SyncPayload | null>(null);
-  const cloudSessionRef = useRef<CloudSession | null>(cloudSession);
-  const isSyncingRef = useRef(false);
-  const isOnlineRef = useRef(isOnline);
-  const hasPendingLocalChangesRef = useRef(hasPendingLocalChanges);
-  const autoSyncEnabledRef = useRef(autoSyncEnabled);
-  const syncModeRef = useRef<SyncMode>(syncMode);
-  const lastCloudSyncAtRef = useRef(lastCloudSyncAt);
-  const followUpSyncRequestedRef = useRef(false);
-  const debounceTimerRef = useRef<number | null>(null);
-  const backoffTimerRef = useRef<number | null>(null);
-  const backoffAttemptRef = useRef(0);
-  const backoffUntilRef = useRef<number | null>(null);
-  const hasAutoSyncedOnLoadRef = useRef(false);
-  const previousAutoSyncStateRef = useRef({
-    autoSyncEnabled,
-    hasCloudSession: syncMode === "google_drive" && Boolean(cloudSession),
-  });
   const bannerIdRef = useRef(0);
   const onboardingStateRef = useRef<OnboardingState | null>(onboardingState);
   const onboardingViewedRef = useRef(false);
@@ -368,45 +320,6 @@ function App() {
       }
     >(),
   );
-  const syncService = useMemo<CloudSyncService | null>(
-    () => createCloudSyncService(),
-    [],
-  );
-  const cloudSyncEnabled = true;
-  const cloudConfigured = true;
-  const activeCloudSession = cloudSession;
-
-  useEffect(() => {
-    if (!syncService) return;
-    void syncService
-      .init()
-      .then(async () => {
-        const session = syncService.getSession();
-        if (session) {
-          setCloudSession(session);
-          const metadata = await db.getWorkspaceMetadata();
-          if (metadata.binding && metadata.binding.accountId !== session.accountId) {
-            setAccountMismatch(session);
-          }
-        }
-      })
-      .catch((error) => {
-        console.warn("Failed to pre-initialize cloud sync", error);
-      });
-  }, [syncService]);
-
-  useEffect(() => {
-    if (!syncService) return;
-    let cancelled = false;
-    void syncService.completeRedirectLoginIfPresent().then((result) => {
-      if (cancelled || !result.handled) return;
-      setRedirectAuthCompletion(result);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [syncService]);
-
   function showBanner(
     tone: Banner["tone"],
     message: string,
@@ -435,34 +348,6 @@ function App() {
   }
 
   useEffect(() => {
-    payloadRef.current = payload;
-  }, [payload]);
-
-  useEffect(() => {
-    cloudSessionRef.current = cloudSession;
-  }, [cloudSession]);
-
-  useEffect(() => {
-    isSyncingRef.current = isSyncing;
-  }, [isSyncing]);
-
-  useEffect(() => {
-    isOnlineRef.current = isOnline;
-  }, [isOnline]);
-
-  useEffect(() => {
-    hasPendingLocalChangesRef.current = hasPendingLocalChanges;
-  }, [hasPendingLocalChanges]);
-
-  useEffect(() => {
-    autoSyncEnabledRef.current = autoSyncEnabled;
-  }, [autoSyncEnabled]);
-
-  useEffect(() => {
-    lastCloudSyncAtRef.current = lastCloudSyncAt;
-  }, [lastCloudSyncAt]);
-
-  useEffect(() => {
     setStoredItem(
       "emberlist.showCompletedToday",
       JSON.stringify(showCompletedToday),
@@ -489,29 +374,6 @@ function App() {
   }, [use24HourTime]);
 
   useEffect(() => {
-    removeStoredItem("emberlist.autoSyncEnabled");
-  }, [autoSyncEnabled]);
-
-  useEffect(() => {
-    removeStoredItem("emberlist.syncMode");
-  }, []);
-
-  useEffect(() => {
-    if (lastCloudSyncAt === null) {
-      removeStoredItem("emberlist.lastCloudSyncAt");
-      return;
-    }
-    setStoredItem(
-      "emberlist.lastCloudSyncAt",
-      String(lastCloudSyncAt),
-    );
-  }, [lastCloudSyncAt]);
-
-  useEffect(() => {
-    writeStoredCloudSession(cloudSession);
-  }, [cloudSession]);
-
-  useEffect(() => {
     writeStoredActivityEntries(activityEntries);
   }, [activityEntries]);
 
@@ -526,20 +388,6 @@ function App() {
   useEffect(() => startOnboardingAnalyticsDelivery(), []);
 
   useEffect(() => {
-    const handleAccountEvent = (event: StorageEvent) => {
-      if (event.key !== "emberlist.accountEvent") return;
-      payloadRef.current = null;
-      cloudSessionRef.current = null;
-      setPayload(null);
-      setCloudSession(null);
-      setWorkspaceBinding(null);
-      setHasPendingLocalChanges(false);
-    };
-    window.addEventListener("storage", handleAccountEvent);
-    return () => window.removeEventListener("storage", handleAccountEvent);
-  }, []);
-
-  useEffect(() => {
     persistAnalyticsEnabled(analyticsEnabled);
   }, [analyticsEnabled]);
 
@@ -552,61 +400,48 @@ function App() {
     return () => window.clearTimeout(timeoutId);
   }, [banner]);
 
-  const loadData = useMemo(
-    () => async () => {
-      setBootState("loading");
-      setBootError(null);
-      try {
-        const [data, metadata] = await Promise.all([
-          db.getPayload(),
-          db.getWorkspaceMetadata(),
-        ]);
-        setWorkspaceBinding(metadata.binding);
-        setHasPendingLocalChanges(
-          metadata.mutationGeneration !== metadata.uploadedGeneration,
-        );
-        const repaired = repairRecurringTasks(data);
-        const recurringMaintenance = describeRecurringMaintenance(repaired);
-        if (recurringMaintenance) {
-          await persistPayload(repaired.payload, true);
-          showBanner("info", `${recurringMaintenance}.`);
-        } else {
-          payloadRef.current = data;
-          setPayload(data);
-        }
-        setBootState("ready");
-      } catch (error) {
-        console.error("Failed to load local workspace", error);
-        payloadRef.current = null;
-        setPayload(null);
-        setBootError(
-          error instanceof Error
-            ? error.message
-            : "Failed to load local workspace.",
-        );
-        setBootState("error");
+  const onSyncNotice = useEffectEvent((notice: SyncNotice) => {
+    switch (notice.type) {
+      case "clear":
+        removeStoredItem("emberlist.browserBackup");
+        removeStoredItem("emberlist.activityEntries");
+        removeStoredItem(ONBOARDING_STORAGE_KEY);
+        removeStoredItemsByPrefix("emberlist.projectView.");
+        undoActivityMapRef.current.clear();
+        setActivityEntries([]);
+        setOnboardingState(null);
+        setBanner(null);
+        setIsQuickAddOpen(false);
+        setQuickAddOverride(null);
+        break;
+      case "maintenance": {
+        const description = describeRecurringMaintenance(notice);
+        if (description) showBanner("info", description + ".");
+        break;
       }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  function clearDebounceTimer() {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
+      case "success":
+        setIsCloudConnectDialogOpen(false);
+        showBanner("success", notice.message);
+        break;
+      case "error":
+        showBanner("error", notice.message, notice.invalidFile ? {
+          actionLabel: "Replace cloud copy",
+          persistOnNavigation: true,
+          onAction: () => handleReplaceCorruptCloudWorkspace(notice.invalidFile),
+        } : undefined);
+        break;
+      case "analytics":
+        trackProductEvent("sync_action", {
+          action: "sync",
+          result: notice.failure ? "failure" : "success",
+          origin: notice.automatic ? "system" : "settings",
+          ...(notice.failure && { errorCategory: analyticsErrorCategory(notice.failure) }),
+        });
+        break;
     }
-  }
+  });
 
-  function clearBackoffTimer() {
-    if (backoffTimerRef.current !== null) {
-      window.clearTimeout(backoffTimerRef.current);
-      backoffTimerRef.current = null;
-    }
-  }
+  useEffect(() => sync.start((notice) => onSyncNotice(notice)), [sync]);
 
   function recordActivity(
     taskIds: string[],
@@ -622,13 +457,6 @@ function App() {
     };
     setActivityEntries((current) => appendActivityEntry(current, entry));
     return entry.id;
-  }
-
-  function getRecurringMaintenanceChangeCount(result: {
-    repairedCount: number;
-    removedDuplicateCount: number;
-  }) {
-    return result.repairedCount + result.removedDuplicateCount;
   }
 
   function describeRecurringMaintenance(result: {
@@ -681,7 +509,7 @@ function App() {
     const undoRecord = undoActivityMapRef.current.get(activityId);
     if (!undoRecord) return;
     undoActivityMapRef.current.delete(activityId);
-    await persistPayload(undoRecord.previousPayload, true);
+    await sync.save(undoRecord.previousPayload);
     recordActivity(
       undoRecord.taskIds,
       "Undid recent change",
@@ -689,175 +517,6 @@ function App() {
     );
     showBanner("info", undoRecord.undoMessage);
     trackProductEvent("undo_used", { action: "undo" });
-  }
-
-  async function runCloudSync({
-    interactiveAuth,
-    automatic,
-  }: {
-    interactiveAuth: boolean;
-    automatic: boolean;
-  }): Promise<CloudSyncOutcome> {
-    if (!syncService) return { status: "skipped" };
-    if (automatic && !cloudSessionRef.current) return { status: "skipped" };
-    if (!interactiveAuth && !isOnlineRef.current) return { status: "skipped" };
-
-    const backoffUntil = backoffUntilRef.current;
-    if (automatic && backoffUntil !== null && Date.now() < backoffUntil) {
-      return { status: "skipped" };
-    }
-
-    if (isSyncingRef.current) {
-      followUpSyncRequestedRef.current = true;
-      return { status: "skipped" };
-    }
-
-    clearDebounceTimer();
-    clearBackoffTimer();
-    setIsSyncing(true);
-    setLastSyncError(null);
-
-    try {
-      const mergedPayload = await syncService.sync({ interactiveAuth });
-      const repaired = repairRecurringTasks(mergedPayload);
-      const recurringMaintenance = describeRecurringMaintenance(repaired);
-      await persistPayload(
-        repaired.payload,
-        getRecurringMaintenanceChangeCount(repaired) > 0,
-      );
-      setLastCloudSyncAt(Date.now());
-      const session = syncService.getSession();
-      setCloudSession(session);
-      if (session) {
-        const metadata = await db.getWorkspaceMetadata();
-        if (!metadata.binding) {
-          const binding: AccountBinding = {
-            accountId: session.accountId,
-            email: session.email,
-            name: session.name,
-            boundAt: Date.now(),
-            initialSyncCompleted: true,
-          };
-          await db.bindWorkspace(binding);
-          setWorkspaceBinding(binding);
-        } else if (metadata.binding.accountId !== session.accountId) {
-          setAccountMismatch(session);
-          throw new Error("A different Google account owns this browser cache.");
-        }
-      }
-      const syncedMetadata = await db.getWorkspaceMetadata();
-      setHasPendingLocalChanges(
-        syncedMetadata.mutationGeneration !== syncedMetadata.uploadedGeneration ||
-          getRecurringMaintenanceChangeCount(repaired) > 0,
-      );
-      backoffAttemptRef.current = 0;
-      backoffUntilRef.current = null;
-      trackProductEvent("sync_action", {
-        action: "sync",
-        result: "success",
-        origin: automatic ? "system" : "settings",
-      });
-      if (!automatic) {
-        showBanner(
-          "success",
-          recurringMaintenance
-            ? `Cloud sync completed. ${recurringMaintenance}.`
-            : "Cloud sync completed.",
-        );
-      } else if (recurringMaintenance) {
-        showBanner("info", `${recurringMaintenance} after sync.`);
-      }
-      return { status: "success", payload: repaired.payload };
-    } catch (error) {
-      console.error("Cloud sync failed", error);
-      const message = normalizeCloudSyncErrorMessage(
-        error instanceof Error ? error.message : "Cloud sync failed.",
-      );
-      setLastSyncError(message);
-      if (!automatic) {
-        if (message.toLowerCase().includes("invalid or corrupted")) {
-          showBanner("error", message, {
-            actionLabel: "Replace cloud copy",
-            persistOnNavigation: true,
-            onAction: handleReplaceCorruptCloudWorkspace,
-          });
-        } else {
-          showBanner("error", message);
-        }
-      } else {
-        const delayMs = Math.min(
-          5 * 60_000,
-          30_000 * 2 ** backoffAttemptRef.current,
-        );
-        backoffAttemptRef.current += 1;
-        backoffUntilRef.current = Date.now() + delayMs;
-        backoffTimerRef.current = window.setTimeout(() => {
-          void runCloudSync({ interactiveAuth: false, automatic: true });
-        }, delayMs);
-      }
-      if (
-        message.includes("popup_closed") ||
-        message.includes("access_denied") ||
-        message.toLowerCase().includes("sign-in was closed")
-      ) {
-        trackProductEvent("sync_action", {
-          action: "sync",
-          result: "cancelled",
-          origin: automatic ? "system" : "settings",
-        });
-        return { status: "cancelled" };
-      }
-      trackProductEvent("sync_action", {
-        action: "sync",
-        result: "failure",
-        origin: automatic ? "system" : "settings",
-        errorCategory: analyticsErrorCategory(message),
-      });
-      return { status: "error", message };
-    } finally {
-      setIsSyncing(false);
-      if (followUpSyncRequestedRef.current && isOnlineRef.current) {
-        followUpSyncRequestedRef.current = false;
-        clearDebounceTimer();
-        debounceTimerRef.current = window.setTimeout(() => {
-          void runCloudSync({ interactiveAuth: false, automatic: true });
-        }, AUTO_SYNC_DEBOUNCE_MS);
-      }
-    }
-  }
-
-  async function persistPayload(
-    nextPayload: SyncPayload,
-    markDirty: boolean = false,
-  ) {
-    const storedPayload = await db.getPayload();
-    const reconciled = reconcileLocalPersistPayload(storedPayload, nextPayload);
-    await db.savePayload(reconciled.payload);
-    if (markDirty) await db.markLocalMutation();
-    payloadRef.current = reconciled.payload;
-    setPayload(reconciled.payload);
-    if (markDirty) {
-      setHasPendingLocalChanges(true);
-      if (isSyncingRef.current) {
-        followUpSyncRequestedRef.current = true;
-      } else if (syncService) {
-        const syncDelay = resolveDebouncedSyncDelay({
-          autoSyncEnabled: autoSyncEnabledRef.current,
-          hasCloudSession: Boolean(cloudSessionRef.current),
-          isOnline: isOnlineRef.current,
-          isSyncing: false,
-          applyingRemoteChanges: false,
-          lastSyncedAt: lastCloudSyncAtRef.current,
-          now: Date.now(),
-        });
-        if (syncDelay !== null) {
-          clearDebounceTimer();
-          debounceTimerRef.current = window.setTimeout(() => {
-            void runCloudSync({ interactiveAuth: false, automatic: true });
-          }, syncDelay);
-        }
-      }
-    }
   }
 
   function showUndoBanner(
@@ -876,7 +535,7 @@ function App() {
           await handleUndoActivity(activityId);
           return;
         }
-        await persistPayload(previousPayload, true);
+        await sync.save(previousPayload);
         showBanner("info", undoMessage);
       },
       secondaryActionLabel: extraOptions?.secondaryActionLabel,
@@ -896,10 +555,10 @@ function App() {
       };
     },
   ): Promise<SyncPayload | null> {
-    const current = payloadRef.current;
+    const current = sync.payload;
     if (!current) return null;
     const nextPayload = updater(current);
-    await persistPayload(nextPayload, true);
+    await sync.save(nextPayload);
     let activityId: string | undefined;
     if (options.activity) {
       activityId = recordActivity(
@@ -921,51 +580,19 @@ function App() {
   async function handleResetLocalCache() {
     setIsResettingCache(true);
     try {
-      await db.reset();
-      showBanner(
-        "info",
-        "Local web cache cleared. A fresh workspace was created.",
-      );
-      await loadData();
-    } catch (error) {
-      console.error("Failed to reset local web cache", error);
-      setBootError(
-        error instanceof Error
-          ? error.message
-          : "Failed to reset local web cache.",
-      );
-      setBootState("error");
+      await sync.load(true);
     } finally {
       setIsResettingCache(false);
     }
   }
 
-  async function handleCloudSync() {
-    if (!syncService) {
-      const message = "Google Drive sync is temporarily unavailable.";
-      setLastSyncError(message);
-      showBanner("error", message);
-      return;
-    }
-
-    if (!cloudSessionRef.current) {
-      setIsCloudConnectDialogOpen(true);
-      return;
-    }
-
-    await runCloudSync({ interactiveAuth: true, automatic: false });
-    setBootState("ready");
+  function handleCloudSync() {
+    if (!cloudSession && isOnline) setIsCloudConnectDialogOpen(true);
+    else void sync.request("manual");
   }
 
-  async function handleConnectCloudSync() {
-    await runCloudSync({ interactiveAuth: true, automatic: false });
-    if (!cloudSessionRef.current && syncService?.getSession()) {
-      setCloudSession(syncService.getSession());
-    }
-    if (syncService?.getSession()) {
-      setIsCloudConnectDialogOpen(false);
-    }
-    setBootState("ready");
+  function handleConnectCloudSync() {
+    void sync.request("connect");
   }
 
   function updateOnboardingState(next: OnboardingState) {
@@ -984,131 +611,17 @@ function App() {
     updateOnboardingState(completeOnboarding(current, "first_task", now));
   }
 
-  async function handleDisconnectCloud() {
-    if (!syncService) return;
-
-    try {
-      if (!isOnlineRef.current) {
-        throw new Error("Connect to the internet before signing out.");
-      }
-      const outcome = await runCloudSync({
-        interactiveAuth: false,
-        automatic: false,
-      });
-      if (outcome.status !== "success") {
-        throw new Error("The workspace must sync successfully before signing out.");
-      }
-      await syncService.disconnect();
-      await db.clearWorkspace();
-      removeStoredItem("emberlist.browserBackup");
-      removeStoredItem("emberlist.activityEntries");
-      removeStoredItem(ONBOARDING_STORAGE_KEY);
-      removeStoredItem("emberlist.cloudSession");
-      removeStoredItemsByPrefix("emberlist.projectView.");
-      setActivityEntries([]);
-      setOnboardingState(null);
-      payloadRef.current = null;
-      setPayload(null);
-      setWorkspaceBinding(null);
-      setHasPendingLocalChanges(false);
-      cloudSessionRef.current = null;
-      setCloudSession(null);
-      setLastSyncError(null);
-      setStoredItem("emberlist.accountEvent", String(Date.now()));
-      showBanner(
-        "info",
-        "Signed out. Your Google Drive workspace was preserved.",
-      );
-    } catch (error) {
-      showBanner(
-        "error",
-        error instanceof Error
-          ? error.message
-          : "Failed to disconnect Google Drive.",
-      );
-    }
+  function handleDiscardCacheForAccount() {
+    if (window.confirm(
+      "Discard this browser's cached workspace and load the currently signed-in Google account? Unsynced changes in this browser will be permanently lost.",
+    )) void sync.request("discard");
   }
 
-  async function handleDiscardCacheForAccount() {
-    if (!isOnlineRef.current) {
-      setLastSyncError("Connect to the internet before switching Google accounts.");
-      return;
-    }
-    if (!window.confirm(
-      "Discard this browser's cached workspace and load the currently signed-in Google account? Unsynced cache-only changes will be permanently lost.",
-    )) return;
-    await db.clearWorkspace();
-    removeStoredItem("emberlist.browserBackup");
-    removeStoredItem("emberlist.activityEntries");
-    removeStoredItem(ONBOARDING_STORAGE_KEY);
-    removeStoredItemsByPrefix("emberlist.projectView.");
-    setActivityEntries([]);
-    setOnboardingState(null);
-    setWorkspaceBinding(null);
-    setAccountMismatch(null);
-    await loadData();
-    await runCloudSync({ interactiveAuth: false, automatic: false });
-  }
-
-  async function handleReconnectCachedAccount() {
-    if (!syncService || !isOnlineRef.current) {
-      setLastSyncError("Connect to the internet before switching Google accounts.");
-      return;
-    }
-    try {
-      await syncService.disconnect();
-      cloudSessionRef.current = null;
-      setCloudSession(null);
-      setAccountMismatch(null);
-      setLastSyncError(null);
-      await syncService.login(true);
-    } catch (error) {
-      setLastSyncError(
-        error instanceof Error
-          ? error.message
-          : "Could not restart Google authorization.",
-      );
-    }
-  }
-
-  async function handleReplaceCorruptCloudWorkspace() {
-    if (!syncService || !window.confirm(
+  async function handleReplaceCorruptCloudWorkspace(expected = invalidFile) {
+    if (!expected || expected !== sync.getSnapshot().invalidFile) return;
+    if (window.confirm(
       "Replace the unreadable Google Drive workspace with this browser's cached workspace? This cannot recover data that exists only in the unreadable cloud file.",
-    )) return;
-    try {
-      const localPayload = await syncService.replaceCorruptRemoteWithLocal();
-      const session = syncService.getSession();
-      const metadata = await db.getWorkspaceMetadata();
-      if (session && !metadata.binding) {
-        const binding: AccountBinding = {
-          accountId: session.accountId,
-          email: session.email,
-          name: session.name,
-          boundAt: Date.now(),
-          initialSyncCompleted: true,
-        };
-        await db.bindWorkspace(binding);
-        setWorkspaceBinding(binding);
-      }
-      setLastCloudSyncAt(Date.now());
-      setLastSyncError(null);
-      const updatedMetadata = await db.getWorkspaceMetadata();
-      setHasPendingLocalChanges(
-        updatedMetadata.mutationGeneration !== updatedMetadata.uploadedGeneration,
-      );
-      payloadRef.current = localPayload;
-      setPayload(localPayload);
-      showBanner(
-        "success",
-        "The unreadable cloud workspace was replaced with this browser's cached workspace.",
-      );
-    } catch (replacementError) {
-      const message = replacementError instanceof Error
-        ? replacementError.message
-        : "The cloud workspace could not be replaced.";
-      setLastSyncError(message);
-      showBanner("error", message);
-    }
+    )) await sync.request("replace");
   }
 
   async function handleCreateProject(name: string): Promise<string | null> {
@@ -1141,7 +654,7 @@ function App() {
 
   async function handleDeleteProject(projectId: string) {
     const projectName =
-      payloadRef.current?.projects.find((project) => project.id === projectId)
+      sync.payload?.projects.find((project) => project.id === projectId)
         ?.name ?? "Project";
     await applyUndoablePayloadUpdate(
       (current) => deleteProject(current, projectId),
@@ -1180,7 +693,7 @@ function App() {
 
   async function handleDeleteSection(sectionId: string) {
     const sectionName =
-      payloadRef.current?.sections.find((section) => section.id === sectionId)
+      sync.payload?.sections.find((section) => section.id === sectionId)
         ?.name ?? "Section";
     await applyUndoablePayloadUpdate(
       (current) => deleteSection(current, sectionId),
@@ -1192,7 +705,7 @@ function App() {
   }
 
   async function handleToggleTask(taskId: string) {
-    const task = payloadRef.current?.tasks.find(
+    const task = sync.payload?.tasks.find(
       (currentTask) => currentTask.id === taskId && !currentTask.deletedAt,
     );
     if (!task) return;
@@ -1219,7 +732,7 @@ function App() {
   }
 
   async function handleArchiveTask(taskId: string) {
-    const task = payloadRef.current?.tasks.find(
+    const task = sync.payload?.tasks.find(
       (currentTask) => currentTask.id === taskId && !currentTask.deletedAt,
     );
     if (!task) return;
@@ -1297,7 +810,7 @@ function App() {
   ) {
     if (!taskIds.length) return;
     const targetName = projectId
-      ? (payloadRef.current?.projects.find(
+      ? (sync.payload?.projects.find(
           (project) => project.id === projectId && !project.deletedAt,
         )?.name ?? "project")
       : "Inbox";
@@ -1322,7 +835,7 @@ function App() {
   ) {
     if (!taskIds.length) return;
     const targetName = sectionId
-      ? (payloadRef.current?.sections.find(
+      ? (sync.payload?.sections.find(
           (section) => section.id === sectionId && !section.deletedAt,
         )?.name ?? "section")
       : "No section";
@@ -1388,7 +901,7 @@ function App() {
   async function handleDeleteTasks(taskIds: string[]) {
     if (!taskIds.length) return;
     const includesSubtask = taskIds.some((id) =>
-      Boolean(payloadRef.current?.tasks.find((task) => task.id === id)?.parentTaskId),
+      Boolean(sync.payload?.tasks.find((task) => task.id === id)?.parentTaskId),
     );
     await applyUndoablePayloadUpdate(
       (current) => deleteTasks(current, taskIds),
@@ -1412,7 +925,7 @@ function App() {
     draggedTaskId: string,
     parentTaskId: string,
   ) {
-    const current = payloadRef.current;
+    const current = sync.payload;
     if (
       !current ||
       !canReparentTaskAsSubtask(current, draggedTaskId, parentTaskId)
@@ -1443,7 +956,7 @@ function App() {
   }
 
   async function handlePromoteSubtask(taskId: string) {
-    const current = payloadRef.current;
+    const current = sync.payload;
     if (!current) return;
 
     const task = current.tasks.find(
@@ -1486,14 +999,14 @@ function App() {
       return null;
     }
 
-    const current = payloadRef.current;
+    const current = sync.payload;
     if (!current) return null;
 
     const existingIds = new Set(current.tasks.map((task) => task.id));
     const nextPayload = createTask(current, draft);
     const createdTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await persistPayload(nextPayload, true);
+    await sync.save(nextPayload);
     const activityId = createdTask
       ? recordActivity([createdTask.id], "Created task", createdTask.title)
       : undefined;
@@ -1551,7 +1064,7 @@ function App() {
       return null;
     }
 
-    const current = payloadRef.current;
+    const current = sync.payload;
     if (!current) return null;
 
     const existingIds = new Set(current.tasks.map((task) => task.id));
@@ -1563,7 +1076,7 @@ function App() {
     );
     const createdTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await persistPayload(nextPayload, true);
+    await sync.save(nextPayload);
     const activityId = createdTask
       ? recordActivity([createdTask.id], "Created task", createdTask.title)
       : undefined;
@@ -1623,7 +1136,7 @@ function App() {
   }
 
   async function handleDuplicateTask(taskId: string): Promise<string | null> {
-    const current = payloadRef.current;
+    const current = sync.payload;
     const sourceTask =
       current?.tasks.find((task) => task.id === taskId && !task.deletedAt) ??
       null;
@@ -1633,7 +1146,7 @@ function App() {
     const nextPayload = duplicateTask(current, taskId);
     const duplicatedTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await persistPayload(nextPayload, true);
+    await sync.save(nextPayload);
     const activityId = duplicatedTask
       ? recordActivity(
           [duplicatedTask.id],
@@ -1657,19 +1170,6 @@ function App() {
     }
     return duplicatedTask?.id ?? null;
   }
-
-  useEffect(() => {
-    if (
-      bootState !== "ready" ||
-      !cloudSyncEnabled ||
-      !syncService ||
-      !cloudSession ||
-      hasAutoSyncedOnLoadRef.current
-    )
-      return;
-    hasAutoSyncedOnLoadRef.current = true;
-    void runCloudSync({ interactiveAuth: false, automatic: true });
-  }, [bootState, cloudSession, cloudSyncEnabled, syncService]);
 
   useEffect(() => {
     if (bootState !== "ready" || !payload || onboardingState) return;
@@ -1699,139 +1199,6 @@ function App() {
     trackOnboardingEvent("onboarding_viewed");
   }, [onboardingState]);
 
-  useEffect(() => {
-    const previous = previousAutoSyncStateRef.current;
-    const current = {
-      autoSyncEnabled,
-      hasCloudSession: cloudSyncEnabled && Boolean(cloudSession),
-    };
-    previousAutoSyncStateRef.current = current;
-
-    if (bootState !== "ready" || !syncService) {
-      return;
-    }
-
-    if (
-      shouldRunActivationSync(previous, current) &&
-      hasAutoSyncedOnLoadRef.current
-    ) {
-      void runCloudSync({ interactiveAuth: false, automatic: true });
-      return;
-    }
-
-    if (!cloudSyncEnabled || !current.autoSyncEnabled || !current.hasCloudSession) {
-      clearDebounceTimer();
-      clearBackoffTimer();
-      followUpSyncRequestedRef.current = false;
-    }
-  }, [autoSyncEnabled, bootState, cloudSession, cloudSyncEnabled, syncService]);
-
-  useEffect(() => {
-    const handleOnline = () => {
-      const wasOnline = isOnlineRef.current;
-      isOnlineRef.current = true;
-      const shouldSync = shouldRunConnectivityRegainSync(
-        wasOnline,
-        true,
-        {
-          autoSyncEnabled: autoSyncEnabledRef.current,
-          hasCloudSession:
-            syncModeRef.current === "google_drive" &&
-            Boolean(cloudSessionRef.current),
-        },
-      );
-      setIsOnline(true);
-      if (shouldSync) {
-        void runCloudSync({ interactiveAuth: false, automatic: true });
-      }
-    };
-    const handleOffline = () => {
-      isOnlineRef.current = false;
-      setIsOnline(false);
-    };
-
-    window.addEventListener("online", handleOnline);
-    window.addEventListener("offline", handleOffline);
-    return () => {
-      window.removeEventListener("online", handleOnline);
-      window.removeEventListener("offline", handleOffline);
-    };
-  }, [cloudSession, syncService]);
-
-  useEffect(() => {
-    const handleFocus = () => {
-      void runCloudSync({ interactiveAuth: false, automatic: true });
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void runCloudSync({ interactiveAuth: false, automatic: true });
-      }
-    };
-
-    window.addEventListener("focus", handleFocus);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.removeEventListener("focus", handleFocus);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [cloudSession, syncService]);
-
-  useEffect(() => {
-    if (!cloudSyncEnabled || !syncService || !cloudSession) return;
-
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState !== "visible" || !navigator.onLine) return;
-      void runCloudSync({ interactiveAuth: false, automatic: true });
-    }, 5 * 60_000);
-
-    return () => window.clearInterval(intervalId);
-  }, [cloudSession, cloudSyncEnabled, syncService]);
-
-  useEffect(() => {
-    return () => {
-      clearDebounceTimer();
-      clearBackoffTimer();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!redirectAuthCompletion || bootState !== "ready" || !syncService) return;
-
-    let cancelled = false;
-    void (async () => {
-      try {
-        if (redirectAuthCompletion.error) {
-          const message = normalizeCloudSyncErrorMessage(
-            redirectAuthCompletion.error.message,
-          );
-          if (!cancelled) {
-            setLastSyncError(message);
-            showBanner("error", message);
-          }
-          return;
-        }
-
-        if (redirectAuthCompletion.session && !cancelled) {
-          setCloudSession(syncService.getSession());
-          setIsCloudConnectDialogOpen(false);
-        }
-
-        await runCloudSync({
-          interactiveAuth: false,
-          automatic: false,
-        });
-      } finally {
-        if (!cancelled) {
-          setRedirectAuthCompletion(null);
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [bootState, redirectAuthCompletion, syncService]);
-
   if (bootState === "loading") {
     return <LoadingScreen label="Loading your workspace..." />;
   }
@@ -1840,7 +1207,7 @@ function App() {
     return (
       <RecoveryScreen
         message={bootError ?? "Failed to load local workspace."}
-        onRetry={() => void loadData()}
+        onRetry={() => void sync.load()}
         onResetLocalCache={() => void handleResetLocalCache()}
         isResetting={isResettingCache}
       />
@@ -1857,12 +1224,10 @@ function App() {
         error={lastSyncError}
         mismatch={accountMismatch}
         cachedEmail={workspaceBinding?.email ?? null}
-        canReplaceCorrupt={Boolean(
-          lastSyncError?.toLowerCase().includes("invalid or corrupted"),
-        )}
+        canReplaceCorrupt={Boolean(invalidFile)}
         onConnect={() => void (
           accountMismatch
-            ? handleReconnectCachedAccount()
+            ? sync.request("reconnect")
             : handleConnectCloudSync()
         )}
         onDiscardAndSwitch={() => void handleDiscardCacheForAccount()}
@@ -1875,7 +1240,7 @@ function App() {
     return (
       <RecoveryScreen
         message="Local workspace is unavailable."
-        onRetry={() => void loadData()}
+        onRetry={() => void sync.load()}
         onResetLocalCache={() => void handleResetLocalCache()}
         isResetting={isResettingCache}
       />
@@ -1943,14 +1308,14 @@ function App() {
         onWeekStartsOnChange={(value) => setWeekStartsOn(value)}
         use24HourTime={use24HourTime}
         onToggleUse24HourTime={() => setUse24HourTime((value) => !value)}
-        cloudConfigured={cloudConfigured}
-        cloudSession={activeCloudSession}
+        cloudConfigured={true}
+        cloudSession={cloudSession}
         lastSyncError={lastSyncError}
         hasPendingLocalChanges={hasPendingLocalChanges}
         isOnline={isOnline}
         isSyncing={isSyncing}
         lastCloudSyncAt={lastCloudSyncAt}
-        onDisconnectCloud={() => void handleDisconnectCloud()}
+        onDisconnectCloud={() => void sync.request("disconnect")}
         isQuickAddOpen={isQuickAddOpen}
         quickAddOverride={quickAddOverride}
         onOpenQuickAdd={(overrides) => {
@@ -2259,6 +1624,10 @@ function WorkspaceShell({
     lastCloudSyncAt,
   });
   const workspaceIdentity = getWorkspaceIdentity(cloudSession);
+  const SyncIcon = !isOnline ? CloudOff : lastSyncError ? CloudAlert :
+    hasPendingLocalChanges ? CloudUpload : Cloud;
+  const syncLabel = isSyncing ? "Syncing…" : !isOnline ? "Offline" :
+    lastSyncError && cloudSession ? "Retry sync" : "Sync";
   const quickAddContext = useMemo(
     () => ({
       ...getQuickAddContext(location.pathname, payload),
@@ -2744,30 +2113,28 @@ function WorkspaceShell({
               <StatusPill label={cloudStatus.label} tone={cloudStatus.tone} />
             </div>
             <p className="mt-2 text-xs leading-5 text-[#6f655d] [overflow-wrap:anywhere]">
-              {cloudSession?.email ??
-                "Connect Google Drive to keep this workspace synced across browsers and devices."}
+              {!isOnline || hasPendingLocalChanges || lastSyncError
+                ? lastSyncError && isOnline ? lastSyncError : cloudStatus.detail
+                : cloudSession?.email ?? "Connect Google Drive to sync across devices."}
             </p>
             <button
               onClick={onCloudSync}
-              disabled={isSyncing || !cloudConfigured}
+              disabled={isSyncing || !cloudConfigured || !isOnline}
               className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--app-shell-border)] bg-white px-3 py-2 text-sm font-semibold transition hover:bg-[var(--app-surface-soft)] disabled:opacity-70"
             >
               {isSyncing ? (
                 <RefreshCw size={16} className="animate-spin" />
               ) : (
-                <Cloud size={16} />
+                <SyncIcon size={16} />
               )}
               <span>
-                {isSyncing
-                  ? "Syncing..."
-                  : cloudSession
-                    ? "Sync"
-                    : "Connect Google Drive"}
+                {cloudSession || isSyncing || !isOnline ? syncLabel : "Connect Google Drive"}
               </span>
             </button>
             {cloudSession ? (
               <button
                 onClick={onDisconnectCloud}
+                disabled={isSyncing || !isOnline}
                 className="mt-1 w-full rounded-lg px-4 py-1.5 text-xs text-[#695e57] transition hover:bg-[var(--app-surface)]"
               >
                 Sign out
@@ -2820,7 +2187,8 @@ function WorkspaceShell({
                 </button>
                 {cloudConfigured ? (
                 <button
-                  aria-label={isSyncing ? "Syncing" : "Sync"}
+                  aria-label={syncLabel}
+                  title={lastSyncError && isOnline ? lastSyncError : cloudStatus.detail}
                   onClick={onCloudSync}
                   disabled={isSyncing}
                   className={`inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#ece7e3] bg-[var(--app-surface)] px-3 py-2 text-sm font-semibold text-[#2b2b2b] transition hover:bg-[var(--app-surface-soft)] disabled:cursor-not-allowed disabled:opacity-70 md:px-4 ${
@@ -2830,9 +2198,11 @@ function WorkspaceShell({
                   {isSyncing ? (
                     <RefreshCw size={16} className="animate-spin" />
                   ) : (
-                    <Cloud size={16} />
+                    <SyncIcon size={16} />
                   )}
-                  <span className="hidden sm:inline">{isSyncing ? "Syncing..." : "Sync"}</span>
+                  <span className={isOnline && !lastSyncError ? "hidden sm:inline" : "text-xs sm:text-sm"}>
+                    {syncLabel}
+                  </span>
                 </button>
                 ) : null}
               </div>
@@ -5415,6 +4785,7 @@ function SettingsPage({
               {cloudSession ? (
                 <button
                   onClick={onDisconnectCloud}
+                  disabled={isSyncing || !isOnline}
                   className="rounded-full border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-4 py-3 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface)]"
                 >
                   Sign out
@@ -7038,7 +6409,7 @@ function QuickAddDialog({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isSaving, onClose, showBulkChoices]);
 
-  function resetDialogFields() {
+  const resetDialogFields = useCallback(() => {
     setInput(context.prefill ?? "");
     setDescription("");
     setSubtaskInput("");
@@ -7062,7 +6433,7 @@ function QuickAddDialog({
     window.setTimeout(() => {
       inputRef.current?.focus();
     }, 0);
-  }
+  }, [context.prefill]);
 
   useEffect(() => {
     if (lastAppliedContextKeyRef.current === dialogContextKey) {
@@ -7111,6 +6482,7 @@ function QuickAddDialog({
     setRelativeAnchorTaskId(context.relativeAnchorTaskId ?? null);
   }, [
     dialogContextKey,
+    resetDialogFields,
     context.editTaskId,
     context.defaultDueToday,
     context.defaultProjectId,
@@ -9802,20 +9174,21 @@ function getCloudStatus({
     };
   }
 
+  if (!isOnline) {
+    return {
+      label: "Offline",
+      detail: hasPendingLocalChanges
+        ? "Changes are saved here and will sync when you reconnect."
+        : "Showing your saved workspace. Drive will reconnect automatically.",
+      tone: "warning",
+    };
+  }
+
   if (lastSyncError && hasPendingLocalChanges) {
     return {
       label: "Attention",
       detail:
         "The last cloud sync attempt failed and this browser still has local changes waiting to upload.",
-      tone: "warning",
-    };
-  }
-
-  if (!isOnline && hasPendingLocalChanges) {
-    return {
-      label: "Offline",
-      detail:
-        "This browser has local changes waiting to sync. Emberlist will retry when the connection comes back.",
       tone: "warning",
     };
   }
@@ -9840,7 +9213,7 @@ function getCloudStatus({
 
   if (cloudSession?.email) {
     return {
-      label: "Connected",
+      label: lastCloudSyncAt ? "Synced" : "Connected",
       detail: lastCloudSyncAt
         ? `Signed in as ${cloudSession.email}. Last successful sync was ${formatDateTime(lastCloudSyncAt)}.`
         : `Signed in as ${cloudSession.email}. Run Sync now whenever you want to push or pull changes.`,
@@ -10413,14 +9786,6 @@ function readStoredWeekStartsOn(
   return fallback;
 }
 
-function readStoredNumber(key: string): number | null {
-  if (typeof window === "undefined") return null;
-  const raw = getStoredItem(key);
-  if (!raw) return null;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 function readStoredActivityEntries(): ActivityEntry[] {
   if (typeof window === "undefined") return [];
   try {
@@ -10440,40 +9805,6 @@ function writeStoredActivityEntries(entries: ActivityEntry[]) {
   setStoredItem(
     "emberlist.activityEntries",
     JSON.stringify(entries),
-  );
-}
-
-function readStoredCloudSession(): CloudSession | null {
-  if (typeof window === "undefined") return null;
-
-  try {
-    const raw = getStoredItem("emberlist.cloudSession");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as {
-      accountId?: string;
-      email?: string | null;
-      name?: string | null;
-    };
-    if (typeof parsed.accountId !== "string" || !parsed.accountId) return null;
-    return {
-      accountId: parsed.accountId,
-      email: typeof parsed.email === "string" ? parsed.email : null,
-      name: typeof parsed.name === "string" ? parsed.name : null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredCloudSession(session: CloudSession | null) {
-  if (typeof window === "undefined") return;
-  if (!session) {
-    removeStoredItem("emberlist.cloudSession");
-    return;
-  }
-  setStoredItem(
-    "emberlist.cloudSession",
-    JSON.stringify(session),
   );
 }
 

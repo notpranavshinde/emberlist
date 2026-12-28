@@ -17,6 +17,10 @@
    - network and timeout behavior
    - session identity includes a stable Google subject identifier
    - account-bound caches reject a different Google subject before merge
+   - sync requests reject a mismatched session subject or file ID before accessing workspace content
+   - stale reads and racing writes conflict, with strong Drive ETag enforcement for existing files
+   - legacy uploads require a reload, and create verifies that its file is canonical
+   - explicit corruption recovery requires the same invalid revision and refuses valid or newer-schema workspaces
 3. **Storage safety**
    - sign-out uploads pending changes before clearing the account-bound cache
    - stale/local backup corruption handling

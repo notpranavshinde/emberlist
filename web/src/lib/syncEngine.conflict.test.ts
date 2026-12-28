@@ -106,6 +106,14 @@ describe('SyncEngine conflict matrix', () => {
     expect(forward.tasks[0].title).toBe('Zulu');
   });
 
+  it('compares equal timestamps by the same ordered scalar fields as Android', () => {
+    const left = createTestTask({ title: 'Zulu', order: 9, updatedAt: 30 });
+    const right = createTestTask({ title: 'Alpha', order: 10, updatedAt: 30 });
+    const reversed = Object.fromEntries(Object.entries(right).reverse()) as Task;
+    expect(mergeTask(left, reversed).tasks[0]).toEqual(right);
+    expect(mergeTask(reversed, left).tasks[0]).toEqual(right);
+  });
+
   it('normalizes a newer task move into a deleted project and mismatched section', () => {
     const deletedProject = createTestProject({ id: 'project-deleted', updatedAt: 50, deletedAt: 50 });
     const liveProject = createTestProject({ id: 'project-live', updatedAt: 10 });
