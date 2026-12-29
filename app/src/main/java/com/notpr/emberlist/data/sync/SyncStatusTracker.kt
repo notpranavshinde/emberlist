@@ -29,10 +29,6 @@ class SyncStatusTracker {
         _state.update { it.copy(hasPendingLocalChanges = true, changeSequence = it.changeSequence + 1) }
     }
 
-    fun clearError() {
-        _state.update { it.copy(lastError = null) }
-    }
-
     fun onSyncSuccess(coveredSequence: Long) {
         _state.update {
             it.copy(hasPendingLocalChanges = it.changeSequence != coveredSequence, lastError = null)

@@ -13,12 +13,16 @@ import com.notpr.emberlist.data.dao.ProjectDao
 import com.notpr.emberlist.data.dao.ReminderDao
 import com.notpr.emberlist.data.dao.SectionDao
 import com.notpr.emberlist.data.dao.TaskDao
+import com.notpr.emberlist.data.dao.WorkspaceDao
 import com.notpr.emberlist.data.model.ActivityEventEntity
 import com.notpr.emberlist.data.model.Converters
 import com.notpr.emberlist.data.model.LocationEntity
 import com.notpr.emberlist.data.model.ProjectEntity
 import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.SectionEntity
+import com.notpr.emberlist.data.model.SyncBaselineEntity
+import com.notpr.emberlist.data.model.SyncOutboxEntity
+import com.notpr.emberlist.data.model.SyncStateEntity
 import com.notpr.emberlist.data.model.TaskEntity
 
 @Database(
@@ -28,9 +32,12 @@ import com.notpr.emberlist.data.model.TaskEntity
         TaskEntity::class,
         ReminderEntity::class,
         LocationEntity::class,
-        ActivityEventEntity::class
+        ActivityEventEntity::class,
+        SyncStateEntity::class,
+        SyncBaselineEntity::class,
+        SyncOutboxEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -41,6 +48,7 @@ abstract class EmberlistDatabase : RoomDatabase() {
     abstract fun reminderDao(): ReminderDao
     abstract fun locationDao(): LocationDao
     abstract fun activityDao(): ActivityDao
+    abstract fun workspaceDao(): WorkspaceDao
 
     companion object {
         private const val DB_NAME = "emberlist.db"
@@ -112,6 +120,43 @@ abstract class EmberlistDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_state (
+                        id INTEGER NOT NULL,
+                        accountId TEXT NOT NULL,
+                        revision INTEGER NOT NULL,
+                        seeding INTEGER NOT NULL,
+                        mutationId TEXT,
+                        PRIMARY KEY(id)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_baseline (
+                        collection TEXT NOT NULL,
+                        entityId TEXT NOT NULL,
+                        json TEXT NOT NULL,
+                        PRIMARY KEY(collection, entityId)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_outbox (
+                        collection TEXT NOT NULL,
+                        entityId TEXT NOT NULL,
+                        json TEXT,
+                        PRIMARY KEY(collection, entityId)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): EmberlistDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -124,6 +169,7 @@ abstract class EmberlistDatabase : RoomDatabase() {
                     .addMigrations(MIGRATION_3_4)
                     .addMigrations(MIGRATION_4_5)
                     .addMigrations(MIGRATION_5_6)
+                    .addMigrations(MIGRATION_6_7)
                     .build()
                     .also { instance = it }
             }
@@ -136,6 +182,7 @@ abstract class EmberlistDatabase : RoomDatabase() {
                 .addMigrations(MIGRATION_3_4)
                 .addMigrations(MIGRATION_4_5)
                 .addMigrations(MIGRATION_5_6)
+                .addMigrations(MIGRATION_6_7)
                 .build()
         }
     }

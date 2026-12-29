@@ -17,7 +17,7 @@ export function RecoveryScreen({
                 <p className="text-xs font-semibold uppercase tracking-[0.2em] text-rose-500">Recovery</p>
                 <h1 className="mt-3 text-3xl font-semibold">Workspace failed to load</h1>
                 <p className="mt-4 text-sm leading-6 text-slate-600">
-                    Emberlist could not load the local web workspace. Your Google Drive data is unchanged.
+                    Emberlist could not load the local web workspace. Your hosted workspace is unchanged.
                 </p>
                 <p className="mt-4 rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700">{message}</p>
                 <div className="mt-6 flex flex-wrap gap-3">

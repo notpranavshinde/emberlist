@@ -1,12 +1,9 @@
 import {
   assertSameOrigin,
   clearAuthCookies,
-  getConfig,
   handleApiError,
   json,
   methodNotAllowed,
-  readSession,
-  revokeGoogleToken,
   setNoStore,
 } from '../../_lib/auth.js';
 import { enforceRateLimit } from '../../_lib/rate-limit.js';
@@ -26,11 +23,6 @@ export default async function handler(req, res) {
       windowSeconds: 10 * 60,
       includeSession: true,
     });
-    const { cookieSecret } = getConfig();
-    const session = readSession(req, cookieSecret);
-    if (session?.refreshToken) {
-      await revokeGoogleToken(session.refreshToken);
-    }
     clearAuthCookies(res);
     json(res, 200, { ok: true });
   } catch (error) {

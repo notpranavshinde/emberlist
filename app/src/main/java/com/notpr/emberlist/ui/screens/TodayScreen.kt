@@ -97,7 +97,7 @@ fun TodayScreen(
     val completedItems by viewModel.completedToday.collectAsState()
     val workspaceTaskCount by viewModel.workspaceTaskCount.collectAsState()
     val settings by settingsViewModel.settings.collectAsState()
-    val driveWorkspace by settingsViewModel.driveWorkspace.collectAsState()
+    val workspaceBinding by settingsViewModel.workspaceBinding.collectAsState()
     val syncUiState by settingsViewModel.syncUiState.collectAsState()
     val syncNow = rememberSyncNow(settingsViewModel)
     val day by viewModel.day.collectAsState()
@@ -193,7 +193,7 @@ fun TodayScreen(
                     overdueCount = today.overdue.size,
                     onOrganize = { showOrganizeDialog = true },
                     onSync = syncNow,
-                    syncEnabled = driveWorkspace.isBound,
+                    syncEnabled = workspaceBinding.isBound,
                     syncing = syncUiState.isSyncing
                 )
             }

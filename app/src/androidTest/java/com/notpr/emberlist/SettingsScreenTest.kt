@@ -24,12 +24,12 @@ import org.junit.Test
 import org.junit.rules.RuleChain
 
 class SettingsScreenTest {
-    private val boundDriveWorkspaceRule = BoundDriveWorkspaceRule()
+    private val boundWorkspaceRule = BoundWorkspaceRule()
     private val composeRule = createComposeRule()
 
     @get:Rule
     val rules: RuleChain = RuleChain
-        .outerRule(boundDriveWorkspaceRule)
+        .outerRule(boundWorkspaceRule)
         .around(composeRule)
 
     @Test

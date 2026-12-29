@@ -83,7 +83,7 @@ data class TaskEntity(
     val dueAt: Long?,
     val allDay: Boolean,
     val deadlineAt: Long?,
-    val deadlineAllDay: Boolean,
+    val deadlineAllDay: Boolean = false,
     val recurringRule: String?,
     val deadlineRecurringRule: String?,
     val status: TaskStatus,

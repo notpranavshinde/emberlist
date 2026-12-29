@@ -5,8 +5,6 @@ import { SUPPORT_EMAIL } from "../lib/support";
 export default function PublicSite() {
   const { pathname } = useLocation();
   switch (pathname) {
-    case "/plugin":
-      return <CodexPluginPage />;
     case "/privacy":
       return <PrivacyPolicyPage />;
     case "/terms":
@@ -16,11 +14,8 @@ export default function PublicSite() {
   }
 }
 
-const LEGAL_LAST_UPDATED = "September 2, 2026";
+const LEGAL_LAST_UPDATED = "December 28, 2026";
 const GITHUB_REPOSITORY_URL = "https://github.com/notpranavshinde/emberlist";
-const PLUGIN_MARKETPLACE_COMMAND =
-  "codex plugin marketplace add notpranavshinde/emberlist --ref main";
-const PLUGIN_INSTALL_COMMAND = "codex plugin add emberlist@emberlist";
 
 function PublicSiteLayout({
   eyebrow,
@@ -49,7 +44,7 @@ function PublicSiteLayout({
                 Emberlist
               </p>
               <p className="text-xs text-[#7a746d]">
-                Tasks synchronized through Google Drive
+                Tasks synchronized across your devices
               </p>
             </div>
           </NavLink>
@@ -62,12 +57,6 @@ function PublicSiteLayout({
             >
               GitHub
             </a>
-            <NavLink
-              to="/plugin"
-              className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] sm:inline-flex"
-            >
-              Codex plugin
-            </NavLink>
             <NavLink
               to="/privacy"
               className="hidden rounded-full px-4 py-2 text-sm font-semibold text-[#6d5c50] transition hover:bg-[var(--app-surface-soft)] lg:inline-flex"
@@ -130,9 +119,9 @@ function PublicSection({
 function MarketingHomePage() {
   return (
     <PublicSiteLayout
-      eyebrow="Google Drive task management"
-      title="A fast task app that speaks in natural language and syncs through your own Google Drive."
-      description="Capture work the way you think: dates, projects, priorities, repeats, reminders, and subtasks in one quick line. Sign in with Google once and Emberlist keeps the workspace synchronized across Android and the web."
+      eyebrow="Cloud-synced task management"
+      title="A fast task app that speaks in natural language and stays in sync."
+      description="Capture work the way you think: dates, projects, priorities, repeats, reminders, and subtasks in one quick line. Sign in with Google and Emberlist keeps one hosted workspace synchronized across Android and the web."
     >
       <div className="grid gap-6 lg:grid-cols-[1.12fr_0.88fr]">
         <section className="rounded-[32px] border border-[var(--app-shell-border)] bg-[var(--app-surface)] p-6 shadow-sm md:p-8">
@@ -148,12 +137,6 @@ function MarketingHomePage() {
               className="rounded-full border border-[var(--app-shell-border)] bg-[var(--app-surface-soft)] px-5 py-2.5 text-sm font-semibold text-[#221E1C] transition hover:bg-[var(--app-surface)]"
             >
               How sync works
-            </NavLink>
-            <NavLink
-              to="/plugin"
-              className="rounded-full border border-[var(--app-shell-border)] bg-[var(--app-surface-soft)] px-5 py-2.5 text-sm font-semibold text-[#221E1C] transition hover:bg-[var(--app-surface)]"
-            >
-              Use with Codex
             </NavLink>
             <a
               href={GITHUB_REPOSITORY_URL}
@@ -190,22 +173,6 @@ function MarketingHomePage() {
         </section>
 
         <div className="grid gap-5">
-          <PublicSection title="Manage it from Codex">
-            <p>
-              Install the Emberlist plugin from this GitHub repository, connect
-              your account, and manage tasks, projects, reminders, and recurring
-              work from a Codex task.
-            </p>
-            <p>
-              <NavLink
-                to="/plugin"
-                className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-              >
-                Install the Codex plugin
-              </NavLink>
-            </p>
-          </PublicSection>
-
           <PublicSection title="Built for real task maintenance">
             <p>
               Emberlist handles recurring work, overdue cleanup, subtasks,
@@ -216,9 +183,9 @@ function MarketingHomePage() {
 
           <PublicSection title="Private by default">
             <p>
-              Emberlist synchronizes only its own app-specific file in your
-              Google Drive appData folder and never browses your regular Drive
-              documents.
+              This is a personal deployment: only its owner&apos;s Google account
+              can open the workspace. Sign-in asks for your name and email
+              address, not access to your files.
             </p>
           </PublicSection>
         </div>
@@ -238,18 +205,19 @@ function MarketingHomePage() {
             </p>
           </PublicSection>
 
-          <PublicSection title="Private sync">
+          <PublicSection title="Hosted sync">
             <p>
-              Emberlist does not sell task data or store your workspace on a
-              proprietary server. Sync stays in storage you control.
+              Your workspace is stored in Emberlist&apos;s PostgreSQL database
+              so every signed-in device sees the same tasks. Task data is not
+              sold.
             </p>
           </PublicSection>
 
           <PublicSection title="Open source">
             <p>
               Emberlist is open source, so you can inspect how local storage,
-              recurrence, and Google Drive sync work before trusting it with
-              your task system.
+              recurrence, and cloud sync work before trusting it with your task
+              system.
             </p>
             <p>
               <a
@@ -268,145 +236,26 @@ function MarketingHomePage() {
   );
 }
 
-function CodexPluginPage() {
-  return (
-    <PublicSiteLayout
-      eyebrow="Codex plugin"
-      title="Manage Emberlist from Codex."
-      description="Install the plugin directly from the Emberlist GitHub repository, authorize your account, and use structured tools for tasks, projects, reminders, locations, and recurring work."
-    >
-      <div className="grid gap-5 lg:grid-cols-2">
-        <PublicSection title="Install on this machine">
-          <p>
-            The plugin is distributed through Emberlist&apos;s repository
-            marketplace for personal installation. It is not listed in the
-            public OpenAI plugin directory.
-          </p>
-          <ol className="list-decimal space-y-4 pl-5">
-            <li>
-              Add the Emberlist GitHub repository as a Codex marketplace.
-              <pre className="mt-3 overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-                <code>{PLUGIN_MARKETPLACE_COMMAND}</code>
-              </pre>
-            </li>
-            <li>
-              Install the plugin.
-              <pre className="mt-3 overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-                <code>{PLUGIN_INSTALL_COMMAND}</code>
-              </pre>
-            </li>
-            <li>
-              Start a new Codex task, choose Emberlist, and complete the Google
-              authorization screen when prompted.
-            </li>
-          </ol>
-          <p>
-            The repository contains no account secrets. OAuth credentials stay
-            with the Emberlist service and your local Codex installation.
-          </p>
-        </PublicSection>
-
-        <div className="grid gap-5">
-          <PublicSection title="What it can do">
-            <ul className="list-disc space-y-2 pl-5">
-              <li>review and search tasks, projects, reminders, and locations</li>
-              <li>create, edit, move, complete, reopen, and delete workspace items</li>
-              <li>preserve recurrence, reminders, subtasks, and sync conflict rules</li>
-              <li>guide focused Android and web development in this repository</li>
-            </ul>
-          </PublicSection>
-
-          <PublicSection title="Access and control">
-            <p>
-              The plugin requests one broad workspace permission,
-              <span className="font-mono"> emberlist.workspace</span>. You can
-              review its connected client, time zone, and expiry—or disconnect
-              it immediately—from Emberlist Settings.
-            </p>
-            <p>
-              Read the{" "}
-              <NavLink className="font-semibold text-[#dc4c3e]" to="/privacy">
-                privacy policy
-              </NavLink>{" "}
-              and{" "}
-              <NavLink className="font-semibold text-[#dc4c3e]" to="/terms">
-                terms
-              </NavLink>{" "}
-              before connecting.
-            </p>
-          </PublicSection>
-        </div>
-
-        <PublicSection title="Update or remove">
-          <p>Refresh the Git marketplace, then reinstall the plugin:</p>
-          <pre className="overflow-x-auto rounded-2xl bg-[#221E1C] p-4 text-xs leading-6 text-[#fff8ef]">
-            <code>
-              {"codex plugin marketplace upgrade emberlist\n"}
-              {PLUGIN_INSTALL_COMMAND}
-            </code>
-          </pre>
-          <p>
-            Remove it with
-            <span className="font-mono"> codex plugin remove emberlist@emberlist</span>.
-            Disconnecting the Codex grant is a separate action in Emberlist
-            Settings.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Source and support">
-          <p>
-            The plugin bundle and its marketplace manifest are versioned with
-            the Emberlist source code. Review them before installation or open
-            an issue if something is unclear.
-          </p>
-          <p>
-            <a
-              href={`${GITHUB_REPOSITORY_URL}/tree/main/plugins/emberlist`}
-              target="_blank"
-              rel="noreferrer"
-              className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-            >
-              Review the plugin source
-            </a>
-            {" · "}
-            <a
-              href={`mailto:${SUPPORT_EMAIL}`}
-              className="font-semibold text-[#dc4c3e] transition hover:text-[#c84335]"
-            >
-              Contact support
-            </a>
-          </p>
-        </PublicSection>
-      </div>
-    </PublicSiteLayout>
-  );
-}
-
 function PrivacyPolicyPage() {
   return (
     <PublicSiteLayout
       eyebrow="Privacy policy"
       title="How Emberlist stores and uses your data."
-      description={`Last updated ${LEGAL_LAST_UPDATED}. This page explains Google Drive workspace storage, connected Codex clients, and the security metadata Emberlist retains.`}
+      description={`Last updated ${LEGAL_LAST_UPDATED}. This page explains the hosted workspace, device caches, Google sign-in, and analytics.`}
     >
       <div className="grid gap-5">
         <PublicSection title="What Emberlist collects">
           <p>
             Emberlist stores the task data you create in the app, including
-            tasks, projects, sections, reminders, recurrence settings, and
-            related task metadata.
+            tasks, projects, sections, reminders, locations, recurrence
+            settings, and related task metadata.
           </p>
           <p>
-            Emberlist also reads your Google
-            account email address and basic profile name so the app can show
-            which Google account is currently connected.
-          </p>
-          <p>
-            If you connect a Codex client, Emberlist records the client name,
-            authorization dates, selected time zone, and security metadata
-            needed to operate and protect that connection. Workspace content
-            is processed only while fulfilling an authorized request and is
-            not stored in Emberlist's application database or logs.
+            When you sign in with Google, Emberlist receives your Google
+            account identifier, email address, and basic profile name. It uses
+            them to confirm that you own the workspace and to show which account
+            is connected. It does not request access to Google Drive, Gmail, or
+            your other Google data.
           </p>
           <p>
             When anonymous usage analytics are enabled, Emberlist records web
@@ -419,58 +268,30 @@ function PrivacyPolicyPage() {
 
         <PublicSection title="How data is stored">
           <p>
-            On the web, Emberlist stores workspace data locally in your browser.
-            On supported clients, it may also store workspace data locally on
-            your device.
+            Your workspace is hosted in a PostgreSQL database operated for
+            Emberlist and linked to your Google account identifier. It is sent
+            between your devices and the service over HTTPS. Hosting and
+            database providers process it to run the service.
           </p>
           <p>
-            Emberlist stores its sync file in
-            your Google Drive appData folder. That folder is reserved for
-            app-specific data and is not used to access your ordinary Drive
-            files.
+            Each signed-in browser and device also keeps a local copy so the app
+            stays responsive and works through connection interruptions. Changes
+            made offline are uploaded when the connection returns.
           </p>
           <p>
-            Codex connection records are stored in a managed Postgres database.
-            Access and refresh tokens are stored only as hashes, the Google
-            credential needed for the connection is encrypted, and mutation
-            replay records contain request hashes and result identifiers rather
-            than task content.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Connected Codex clients">
-          <p>
-            Emberlist&apos;s Codex plugin is distributed from the public Emberlist
-            GitHub repository for personal installation. It is not listed in
-            OpenAI&apos;s public plugin directory.
+            Deleting an item marks it as deleted so the change can reach your
+            other devices, and that marked record can remain in the hosted
+            workspace.
           </p>
           <p>
-            A connected Codex client receives the single
-            <span className="font-mono"> emberlist.workspace</span> permission.
-            It can read and change the workspace on your behalf, including
-            deleting items or replacing a workspace when you explicitly ask it
-            to do so. You can review and immediately disconnect clients in
-            Settings.
+            If a browser holds data that differs from the hosted workspace when
+            it first connects, Emberlist keeps a private backup in that browser.
+            You can download or delete it in Settings.
           </p>
           <p>
-            Emberlist sends only the data required to answer the authorized
-            tool request to that client. Its handling of the response is also
-            governed by the terms and privacy policy of the client provider.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="How Google Drive access is used">
-          <p>Emberlist uses Google Drive access only to:</p>
-          <ul className="list-disc space-y-2 pl-5">
-            <li>create the Emberlist sync file in your appData folder</li>
-            <li>read the current sync file</li>
-            <li>
-              update the Emberlist sync file as your workspace changes
-            </li>
-          </ul>
-          <p>
-            Emberlist does not use Google Drive access to browse, read, or
-            modify your general Drive documents.
+            Earlier versions of Emberlist kept a sync file in your Google Drive
+            app data. Emberlist no longer reads or changes it. You can remove it
+            from Google Drive under Settings, Manage apps.
           </p>
         </PublicSection>
 
@@ -478,11 +299,8 @@ function PrivacyPolicyPage() {
           <ul className="list-disc space-y-2 pl-5">
             <li>to show your tasks and projects inside the app</li>
             <li>to keep an account-bound device cache responsive</li>
-            <li>
-              to synchronize your workspace between authorized devices
-            </li>
-            <li>to show which account is connected for sync</li>
-            <li>to carry out requests from Codex clients you authorize</li>
+            <li>to synchronize your workspace between your signed-in devices</li>
+            <li>to confirm that only the workspace owner can open it</li>
             <li>to understand onboarding, feature adoption, and reliability</li>
           </ul>
         </PublicSection>
@@ -516,29 +334,19 @@ function PrivacyPolicyPage() {
 
         <PublicSection title="Sharing and retention">
           <p>
-            Emberlist does not sell your personal data. Your data is stored
-            in your own Google Drive appData storage and in account-bound
-            device caches.
+            Emberlist does not sell your personal data. The hosted workspace is
+            kept until it is deleted.
           </p>
           <p>
-            You can sign out, clear account-bound browser data, or export your
-            workspace. Signing out preserves the sync file in your Google Drive.
-          </p>
-          <p>
-            Codex access tokens expire after one hour. Rotating refresh tokens
-            expire after 90 days, grants expire after one year, mutation replay
-            records expire after 24 hours, and security audit records are kept
-            for 30 days. Disconnecting a client deletes its encrypted grant and
-            invalidates its Emberlist tokens without revoking the shared Google
-            authorization used by normal web sync.
+            Signing out ends the browser session and clears its workspace cache.
+            The hosted workspace and any private backups in that browser are
+            preserved. To ask for your hosted workspace to be deleted, contact
+            support.
           </p>
         </PublicSection>
 
         <PublicSection title="Contact">
-          <p>
-            Questions about privacy or Google Drive sync can be sent to{" "}
-            {SUPPORT_EMAIL}.
-          </p>
+          <p>Questions about privacy or sync can be sent to {SUPPORT_EMAIL}.</p>
         </PublicSection>
       </div>
     </PublicSiteLayout>
@@ -566,25 +374,14 @@ function TermsOfServicePage() {
 
         <PublicSection title="Accounts and sync">
           <p>
-            Google Drive access is required to use an Emberlist workspace. You
-            are responsible for the Google account you authorize and the data
-            stored there.
+            A Google sign-in is required to use a hosted Emberlist workspace,
+            and this deployment serves only its owner&apos;s account. You are
+            responsible for the Google account you sign in with.
           </p>
           <p>
-            You can sign out at any time while connected. Emberlist synchronizes
-            pending changes, revokes access, and clears its account-bound device
-            cache while preserving the Drive workspace.
-          </p>
-        </PublicSection>
-
-        <PublicSection title="Connected tools">
-          <p>
-            You may install Emberlist&apos;s Codex plugin from its GitHub repository
-            and authorize Codex clients to manage your Emberlist workspace.
-            The connection includes broad workspace access, including semantic
-            changes, deletions, raw export and, only when explicitly requested,
-            exact workspace replacement. Review requested actions carefully and
-            disconnect clients you no longer trust from Settings.
+            Sync uploads your changes to the hosted workspace. Signing out
+            sends pending changes first and then clears the browser cache while
+            preserving the hosted workspace.
           </p>
         </PublicSection>
 
@@ -595,8 +392,7 @@ function TermsOfServicePage() {
           </p>
           <p>
             You are responsible for keeping backups of data you consider
-            important. Emberlist includes local export and backup controls for
-            that reason.
+            important. The Android app keeps local backups on your device.
           </p>
         </PublicSection>
 

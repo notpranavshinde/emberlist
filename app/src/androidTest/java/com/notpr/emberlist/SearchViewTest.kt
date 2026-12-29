@@ -10,12 +10,12 @@ import org.junit.Test
 import org.junit.rules.RuleChain
 
 class SearchViewTest {
-    private val boundDriveWorkspaceRule = BoundDriveWorkspaceRule()
+    private val boundWorkspaceRule = BoundWorkspaceRule()
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @get:Rule
     val rules: RuleChain = RuleChain
-        .outerRule(boundDriveWorkspaceRule)
+        .outerRule(boundWorkspaceRule)
         .around(composeRule)
 
     @Test

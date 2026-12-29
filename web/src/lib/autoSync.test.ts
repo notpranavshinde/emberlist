@@ -20,30 +20,30 @@ afterEach(() => {
 })
 
 describe('sync queue', () => {
-  it('batches edits until the workspace has been quiet for 1.5 seconds', async () => {
+  it('batches edits until the workspace has been quiet for 200 milliseconds', async () => {
     const run = vi.fn<Run>().mockResolvedValue('clean')
     const queue = new SyncQueue(run)
 
     queue.edit()
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(100)
     queue.edit()
-    await vi.advanceTimersByTimeAsync(1_499)
+    await vi.advanceTimersByTimeAsync(199)
     expect(run).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(1)
     expect(run).toHaveBeenCalledExactlyOnceWith('automatic', expect.any(AbortSignal))
   })
 
-  it('starts a pass within ten seconds even during continuous edits', async () => {
+  it('starts a pass within one second even during continuous edits', async () => {
     const run = vi.fn<Run>().mockResolvedValue('clean')
     const queue = new SyncQueue(run)
 
     queue.edit()
-    for (let elapsed = 1_000; elapsed < 10_000; elapsed += 1_000) {
-      await vi.advanceTimersByTimeAsync(1_000)
+    for (let elapsed = 100; elapsed < 1_000; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100)
       queue.edit()
     }
-    await vi.advanceTimersByTimeAsync(999)
+    await vi.advanceTimersByTimeAsync(99)
     expect(run).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(1)
@@ -112,15 +112,16 @@ describe('sync queue', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(run).toHaveBeenCalledTimes(1)
 
-    await vi.advanceTimersByTimeAsync(9_000)
+    await vi.advanceTimersByTimeAsync(1_000)
     queue.foreground()
     await vi.advanceTimersByTimeAsync(0)
     expect(run).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(8_000)
 
     queue.edit()
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(100)
     queue.foreground()
-    await vi.advanceTimersByTimeAsync(499)
+    await vi.advanceTimersByTimeAsync(99)
     expect(run).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(run).toHaveBeenCalledTimes(2)
@@ -140,6 +141,35 @@ describe('sync queue', () => {
     await queue.request('reconnect')
     expect(run).toHaveBeenLastCalledWith('reconnect', expect.any(AbortSignal))
     expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('runs a user action after the background pass it arrived during', async () => {
+    const active = deferredOutcome()
+    const run = vi.fn<Run>().mockReturnValueOnce(active.promise).mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    void queue.request()
+    const action = queue.request('disconnect')
+    active.resolve('clean')
+    await action
+
+    expect(run.mock.calls.map(([trigger]) => trigger)).toEqual(['automatic', 'disconnect'])
+  })
+
+  it('retries at once when the app is reactivated during a backoff or pause', async () => {
+    const run = vi.fn<Run>().mockResolvedValueOnce('retry').mockResolvedValueOnce('paused').mockResolvedValue('clean')
+    const queue = new SyncQueue(run)
+
+    await queue.request()
+    await vi.advanceTimersByTimeAsync(2_000)
+    queue.foreground(true)
+    await vi.advanceTimersByTimeAsync(2_000)
+    queue.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(run).toHaveBeenCalledTimes(2)
+    queue.foreground(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(run).toHaveBeenCalledTimes(3)
   })
 
   it('clears timers and aborts an active pass when stopped', async () => {

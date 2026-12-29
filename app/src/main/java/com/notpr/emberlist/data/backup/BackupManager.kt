@@ -11,9 +11,7 @@ import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.SectionEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.sync.CURRENT_SYNC_SCHEMA_VERSION
-import com.notpr.emberlist.data.sync.hasSameEntitiesAs
 import com.notpr.emberlist.data.sync.SyncPayload
-import com.notpr.emberlist.data.sync.SyncPayloadStore
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,50 +30,13 @@ data class BackupPayload(
     val activity: List<ActivityEventEntity> = emptyList()
 )
 
-class BackupManager(private val database: EmberlistDatabase) : SyncPayloadStore {
+class BackupManager(private val database: EmberlistDatabase) {
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
     private companion object {
         const val MAX_LOCAL_BACKUPS = 7
         const val BACKUP_FILE_PREFIX = "emberlist-backup-"
         const val PREFS_NAME = "emberlist_sync"
         const val KEY_DEVICE_ID = "device_id"
-    }
-
-    override suspend fun exportSyncPayload(context: Context): SyncPayload = withContext(Dispatchers.IO) {
-        database.withTransaction { buildSyncPayload(context) }
-    }
-
-    override suspend fun applySyncedPayloadIfUnchanged(
-        context: Context,
-        expected: SyncPayload,
-        synced: SyncPayload
-    ): Boolean = withContext(Dispatchers.IO) {
-        database.withTransaction {
-            val current = buildSyncPayload(context)
-            if (!current.hasSameEntitiesAs(expected)) return@withTransaction false
-            if (!current.hasSameEntitiesAs(synced)) {
-                synced.projects.changedFrom(current.projects).forEach { database.projectDao().upsert(it) }
-                synced.sections.changedFrom(current.sections).forEach { database.sectionDao().upsert(it) }
-                synced.tasks.changedFrom(current.tasks).forEach { database.taskDao().upsert(it) }
-                synced.reminders.changedFrom(current.reminders).forEach { database.reminderDao().upsert(it) }
-                synced.locations.changedFrom(current.locations).forEach { database.locationDao().upsert(it) }
-                val syncedReminderIds = synced.reminders.mapTo(mutableSetOf(), ReminderEntity::id)
-                current.reminders.filter { it.id !in syncedReminderIds }.forEach { database.reminderDao().delete(it.id) }
-            }
-            true
-        }
-    }
-
-    suspend fun clearSyncedWorkspace(context: Context, expected: SyncPayload): Boolean =
-        database.withTransaction {
-            if (!buildSyncPayload(context).hasSameEntitiesAs(expected)) return@withTransaction false
-            database.clearAllTables()
-            true
-        }
-
-    private fun <T> List<T>.changedFrom(previous: List<T>): List<T> {
-        val previousEntities = previous.toHashSet()
-        return filterNot { it in previousEntities }
     }
 
     suspend fun exportToUri(context: Context, contentResolver: ContentResolver, uri: Uri) {
@@ -110,10 +71,12 @@ class BackupManager(private val database: EmberlistDatabase) : SyncPayloadStore 
     }
 
     private suspend fun buildBackupPayload(context: Context): BackupPayload {
-        return BackupPayload(
-            sync = buildSyncPayload(context),
-            activity = database.activityDao().getAll()
-        )
+        return database.withTransaction {
+            BackupPayload(
+                sync = buildSyncPayload(context),
+                activity = database.activityDao().getAll()
+            )
+        }
     }
 
     private suspend fun buildSyncPayload(context: Context): SyncPayload {
@@ -146,7 +109,8 @@ class BackupManager(private val database: EmberlistDatabase) : SyncPayloadStore 
 
     private suspend fun applySyncPayloadInCurrentTransaction(payload: SyncPayload, replace: Boolean) {
         if (replace) {
-            database.clearAllTables()
+            // The sync baseline stays, so replaced rows are also deleted from the server.
+            database.workspaceDao().clearContent()
         }
         payload.projects.forEach { database.projectDao().upsert(it) }
         payload.sections.forEach { database.sectionDao().upsert(it) }

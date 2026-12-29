@@ -13,9 +13,8 @@ import com.notpr.emberlist.data.onboarding.OnboardingCompletionMethod
 import com.notpr.emberlist.data.onboarding.OnboardingRepository
 import com.notpr.emberlist.data.onboarding.OnboardingState
 import com.notpr.emberlist.data.onboarding.OnboardingStatus
-import com.notpr.emberlist.data.sync.DriveConnectAndSyncResult
-import com.notpr.emberlist.data.sync.DriveConnectAndSyncUseCase
-import com.notpr.emberlist.data.sync.SyncPayload
+import com.notpr.emberlist.data.sync.CloudSyncResult
+import com.notpr.emberlist.data.sync.CloudSyncUseCase
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -36,7 +35,7 @@ class OnboardingViewModel(
     private val context: Context,
     private val onboardingRepository: OnboardingRepository,
     private val repository: TaskRepository,
-    private val driveConnectAndSync: DriveConnectAndSyncUseCase,
+    private val cloudSync: CloudSyncUseCase,
     private val analytics: OnboardingAnalytics
 ) : ViewModel() {
     val state: StateFlow<OnboardingState?> = onboardingRepository.state.stateIn(
@@ -49,17 +48,14 @@ class OnboardingViewModel(
 
     init {
         viewModelScope.launch {
-            val hasContent = repository.observeWorkspaceTaskCount().first() > 0 ||
-                repository.observeProjects().first().isNotEmpty() ||
-                repository.observeAllSections().first().isNotEmpty()
-            val initialized = onboardingRepository.initialize(hasContent)
+            val initialized = onboardingRepository.initialize(hasLiveContent())
             if (initialized.status == OnboardingStatus.ACTIVE && onboardingRepository.markViewedIfNeeded()) {
                 analytics.track("onboarding_viewed")
             }
             if (initialized.status == OnboardingStatus.ACTIVE && initialized.restorePending && isOnline()) {
                 _restoreState.value = OnboardingRestoreState.Syncing
-                when (val resumed = driveConnectAndSync.start()) {
-                    is DriveConnectAndSyncResult.AuthorizationRequired -> _restoreState.value = OnboardingRestoreState.Idle
+                when (val resumed = cloudSync.start()) {
+                    is CloudSyncResult.AuthorizationRequired -> _restoreState.value = OnboardingRestoreState.Idle
                     else -> consumeRestoreResult(resumed)
                 }
             }
@@ -108,8 +104,8 @@ class OnboardingViewModel(
             }
             onboardingRepository.setRestorePending(true)
             _restoreState.value = OnboardingRestoreState.Syncing
-            when (val result = driveConnectAndSync.start()) {
-                is DriveConnectAndSyncResult.AuthorizationRequired -> {
+            when (val result = cloudSync.start()) {
+                is CloudSyncResult.AuthorizationRequired -> {
                     _restoreState.value = OnboardingRestoreState.Authorizing
                     onAuthorizationRequired(result.pendingIntent)
                 }
@@ -127,33 +123,33 @@ class OnboardingViewModel(
                 return@launch
             }
             _restoreState.value = OnboardingRestoreState.Syncing
-            consumeRestoreResult(driveConnectAndSync.connectResult(data))
+            consumeRestoreResult(cloudSync.connectResult(data))
         }
     }
 
-    private suspend fun consumeRestoreResult(result: DriveConnectAndSyncResult) {
+    private suspend fun consumeRestoreResult(result: CloudSyncResult) {
         when (result) {
-            is DriveConnectAndSyncResult.AuthorizationRequired -> Unit
-            DriveConnectAndSyncResult.Cancelled -> {
+            is CloudSyncResult.AuthorizationRequired -> Unit
+            CloudSyncResult.Cancelled -> {
                 onboardingRepository.setRestorePending(false)
                 _restoreState.value = OnboardingRestoreState.Idle
                 analytics.track("onboarding_restore_result", mapOf("result" to "cancelled"))
             }
-            is DriveConnectAndSyncResult.Failure -> {
+            is CloudSyncResult.Failure -> {
                 onboardingRepository.setRestorePending(false)
                 _restoreState.value = OnboardingRestoreState.Failure(result.message)
                 analytics.track("onboarding_restore_result", mapOf("result" to "error"))
             }
-            is DriveConnectAndSyncResult.Success -> {
-                val nonEmpty = result.result.payload.hasLiveWorkspaceContent()
+            CloudSyncResult.Success -> {
                 onboardingRepository.setRestorePending(false)
-                if (nonEmpty) {
+                if (hasLiveContent()) {
                     val current = state.value
-                    onboardingRepository.complete(OnboardingCompletionMethod.DRIVE_RESTORE)
+                    onboardingRepository.complete(OnboardingCompletionMethod.CLOUD_RESTORE)
                     _restoreState.value = OnboardingRestoreState.Success
                     analytics.track("onboarding_restore_result", mapOf("result" to "success"))
                     analytics.track(
                         "onboarding_completed",
+                        // The analytics API still uses this name for a cloud restore.
                         mapOf("method" to "drive_restore", "elapsedBucket" to elapsedBucket(current?.startedAt))
                     )
                 } else {
@@ -163,6 +159,11 @@ class OnboardingViewModel(
             }
         }
     }
+
+    private suspend fun hasLiveContent(): Boolean =
+        repository.observeWorkspaceTaskCount().first() > 0 ||
+            repository.observeProjects().first().isNotEmpty() ||
+            repository.observeAllSections().first().isNotEmpty()
 
     private fun isOnline(): Boolean {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -181,8 +182,3 @@ class OnboardingViewModel(
         }
     }
 }
-
-private fun SyncPayload.hasLiveWorkspaceContent(): Boolean =
-    tasks.any { it.deletedAt == null } ||
-        projects.any { it.deletedAt == null } ||
-        sections.any { it.deletedAt == null }

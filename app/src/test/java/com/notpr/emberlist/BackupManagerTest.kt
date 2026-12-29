@@ -15,6 +15,8 @@ import com.notpr.emberlist.data.model.ProjectEntity
 import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.ReminderType
 import com.notpr.emberlist.data.model.SectionEntity
+import com.notpr.emberlist.data.model.SyncBaselineEntity
+import com.notpr.emberlist.data.model.SyncStateEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
 import com.notpr.emberlist.data.sync.SyncPayload
@@ -67,70 +69,26 @@ class BackupManagerTest {
     }
 
     @Test
-    fun syncPayloadDoesNotContainActivity() = kotlinx.coroutines.runBlocking {
-        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-
-        seedDatabase(db)
-        val manager = BackupManager(db)
-        val syncPayload = manager.exportSyncPayload(context)
-
-        assertEquals(1, syncPayload.tasks.size)
-        assertEquals(1, syncPayload.reminders.size)
-        assertFalse(json.encodeToString(syncPayload).contains("activity"))
-
-        db.close()
-    }
-
-    @Test
-    fun syncSnapshotRejectsConcurrentRoomEditAndPreservesActivity() = kotlinx.coroutines.runBlocking {
+    fun replacingImportKeepsTheSyncBaselineSoOldRowsAreDeletedFromTheServer() = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java).build()
         try {
+            val now = 1_700_000_000_000L
             seedDatabase(db)
-            val manager = BackupManager(db)
-            val expected = manager.exportSyncPayload(context)
-            val task = expected.tasks.single()
-            val edited = task.copy(title = "Edited locally", updatedAt = task.updatedAt + 1)
-            db.taskDao().upsert(edited)
-            val synced = expected.copy(tasks = listOf(task.copy(title = "Outdated sync")), reminders = emptyList())
+            val state = SyncStateEntity(accountId = "account", revision = 4)
+            val confirmed = SyncBaselineEntity("tasks", "t1", json.encodeToString(seededTask(now)))
+            db.workspaceDao().saveState(state)
+            db.workspaceDao().upsertBaseline(listOf(confirmed))
+            val replacement = BackupPayload(SyncPayload(tasks = listOf(seededTask(now).copy(id = "t2"))))
+            val file = File(temp.root, "replacement.json").apply { writeText(json.encodeToString(replacement)) }
 
-            assertFalse(manager.applySyncedPayloadIfUnchanged(context, expected, synced))
-            assertEquals(edited, db.taskDao().getAll().single())
-            assertEquals(1, db.reminderDao().getAll().size)
+            BackupManager(db).importFromFile(file, replace = true)
 
-            val latest = manager.exportSyncPayload(context)
-            val completed = edited.copy(status = TaskStatus.COMPLETED, updatedAt = edited.updatedAt + 1)
-            assertTrue(manager.applySyncedPayloadIfUnchanged(
-                context,
-                latest,
-                latest.copy(tasks = listOf(completed), reminders = emptyList())
-            ))
-            assertEquals(completed, db.taskDao().getAll().single())
-            assertTrue(db.reminderDao().getAll().isEmpty())
-            assertEquals(1, db.activityDao().getAll().size)
-        } finally {
-            db.close()
-        }
-    }
-
-    @Test
-    fun signOutOnlyClearsTheConfirmedWorkspace() = kotlinx.coroutines.runBlocking {
-        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val db = Room.inMemoryDatabaseBuilder(context, EmberlistDatabase::class.java).build()
-        try {
-            seedDatabase(db)
-            val manager = BackupManager(db)
-            val confirmed = manager.exportSyncPayload(context)
-            val edit = confirmed.tasks.single().copy(title = "Not uploaded yet")
-            db.taskDao().upsert(edit)
-            assertFalse(manager.clearSyncedWorkspace(context, confirmed))
-            assertEquals(edit, db.taskDao().getAll().single())
-            assertTrue(manager.clearSyncedWorkspace(context, manager.exportSyncPayload(context)))
-            assertTrue(db.taskDao().getAll().isEmpty())
+            assertEquals(listOf("t2"), db.taskDao().getAll().map { it.id })
+            assertTrue(db.projectDao().getAll().isEmpty())
             assertTrue(db.activityDao().getAll().isEmpty())
+            assertEquals(state, db.workspaceDao().state())
+            assertEquals(listOf(confirmed), db.workspaceDao().baseline())
         } finally {
             db.close()
         }

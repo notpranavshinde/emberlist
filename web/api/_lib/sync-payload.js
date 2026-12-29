@@ -1,4 +1,6 @@
-export const MAX_SYNC_BODY_BYTES = 2 * 1024 * 1024;
+export const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
+// A full first upload also needs JSON keys, commas and mutation metadata.
+export const MAX_SYNC_BODY_BYTES = MAX_WORKSPACE_BYTES + 64 * 1024;
 export const SYNC_SCHEMA_VERSION = 1;
 
 const MAX_ENTITY_COUNT = 20_000;
@@ -42,7 +44,7 @@ function validateProject(input, label) {
   string(value.name, `${label}.name`, MAX_SHORT_TEXT_LENGTH);
   string(value.color, `${label}.color`, MAX_SHORT_TEXT_LENGTH);
   boolean(value.favorite, `${label}.favorite`);
-  number(value.order, `${label}.order`);
+  int32(value.order, `${label}.order`);
   boolean(value.archived, `${label}.archived`);
   nullableEnum(value.viewPreference, `${label}.viewPreference`, viewPreferences);
 }
@@ -51,7 +53,7 @@ function validateSection(input, label) {
   const value = metadata(input, label);
   string(value.projectId, `${label}.projectId`, MAX_ID_LENGTH);
   string(value.name, `${label}.name`, MAX_SHORT_TEXT_LENGTH);
-  number(value.order, `${label}.order`);
+  int32(value.order, `${label}.order`);
 }
 
 function validateTask(input, label) {
@@ -61,26 +63,26 @@ function validateTask(input, label) {
   nullableString(value.projectId, `${label}.projectId`, MAX_ID_LENGTH);
   nullableString(value.sectionId, `${label}.sectionId`, MAX_ID_LENGTH);
   enumeration(value.priority, `${label}.priority`, priorities);
-  nullableNumber(value.dueAt, `${label}.dueAt`);
+  nullableTimestamp(value.dueAt, `${label}.dueAt`);
   boolean(value.allDay, `${label}.allDay`);
-  nullableNumber(value.deadlineAt ?? null, `${label}.deadlineAt`);
+  nullableTimestamp(value.deadlineAt ?? null, `${label}.deadlineAt`);
   optionalBoolean(value.deadlineAllDay, `${label}.deadlineAllDay`);
   nullableString(value.recurringRule ?? null, `${label}.recurringRule`, MAX_SHORT_TEXT_LENGTH);
   nullableString(value.deadlineRecurringRule ?? null, `${label}.deadlineRecurringRule`, MAX_SHORT_TEXT_LENGTH);
   enumeration(value.status, `${label}.status`, taskStatuses);
-  nullableNumber(value.completedAt, `${label}.completedAt`);
+  nullableTimestamp(value.completedAt, `${label}.completedAt`);
   nullableString(value.parentTaskId, `${label}.parentTaskId`, MAX_ID_LENGTH);
   nullableString(value.locationId, `${label}.locationId`, MAX_ID_LENGTH);
   nullableEnum(value.locationTriggerType, `${label}.locationTriggerType`, triggerTypes);
-  number(value.order, `${label}.order`);
+  int32(value.order, `${label}.order`);
 }
 
 function validateReminder(input, label) {
   const value = metadata(input, label);
   string(value.taskId, `${label}.taskId`, MAX_ID_LENGTH);
   enumeration(value.type, `${label}.type`, reminderTypes);
-  nullableNumber(value.timeAt, `${label}.timeAt`);
-  nullableNumber(value.offsetMinutes, `${label}.offsetMinutes`);
+  nullableTimestamp(value.timeAt, `${label}.timeAt`);
+  if (value.offsetMinutes !== null) int32(value.offsetMinutes, `${label}.offsetMinutes`);
   nullableString(value.locationId, `${label}.locationId`, MAX_ID_LENGTH);
   nullableEnum(value.locationTriggerType, `${label}.locationTriggerType`, triggerTypes);
   boolean(value.enabled, `${label}.enabled`);
@@ -93,15 +95,15 @@ function validateLocation(input, label) {
   string(value.address, `${label}.address`, MAX_LONG_TEXT_LENGTH);
   number(value.lat, `${label}.lat`);
   number(value.lng, `${label}.lng`);
-  number(value.radiusMeters, `${label}.radiusMeters`);
+  int32(value.radiusMeters, `${label}.radiusMeters`);
 }
 
 function metadata(input, label) {
   const value = object(input, label);
   string(value.id, `${label}.id`, MAX_ID_LENGTH);
-  number(value.createdAt, `${label}.createdAt`);
-  number(value.updatedAt, `${label}.updatedAt`);
-  nullableNumber(value.deletedAt ?? null, `${label}.deletedAt`);
+  timestamp(value.createdAt, `${label}.createdAt`);
+  timestamp(value.updatedAt, `${label}.updatedAt`);
+  nullableTimestamp(value.deletedAt ?? null, `${label}.deletedAt`);
   return value;
 }
 
@@ -133,8 +135,21 @@ function number(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) invalid(`${label} must be a finite number.`);
 }
 
-function nullableNumber(value, label) {
-  if (value !== null) number(value, label);
+// Room stores order, radius and offsets as Int and timestamps as Long.
+// Reject unrepresentable rows before another device downloads them.
+function int32(value, label) {
+  if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    invalid(`${label} must be a 32-bit integer.`);
+  }
+}
+
+function timestamp(value, label) {
+  number(value, label);
+  if (!Number.isSafeInteger(value)) invalid(`${label} must be an integer timestamp.`);
+}
+
+function nullableTimestamp(value, label) {
+  if (value !== null) timestamp(value, label);
 }
 
 function integer(value, label, { min, max }) {

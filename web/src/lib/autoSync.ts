@@ -1,10 +1,11 @@
-export type SyncTrigger = 'automatic' | 'manual' | 'connect' | 'replace' | 'disconnect' | 'discard' | 'reconnect'
+export type SyncTrigger = 'automatic' | 'manual' | 'connect' | 'disconnect' | 'discard' | 'reconnect'
 type Outcome = 'clean' | 'pending' | 'retry' | 'paused'
 type Run = (trigger: SyncTrigger, signal: AbortSignal) => Promise<Outcome>
 
-const debounceMs = 1_500
-const maxWaitMs = 10_000
+const debounceMs = 200
+const maxWaitMs = 1_000
 const maxRetryMs = 300_000
+const foregroundGapMs = 2_000
 
 // A single timer owns both batching and backoff. Edits during a request are
 // reconciled at commit and get one more pass if they missed the snapshot.
@@ -18,6 +19,7 @@ export class SyncQueue {
   private retryCount = 0
   private paused = false
   private lastStart = -Infinity
+  private stops = 0
 
   constructor(run: Run) {
     this.run = run
@@ -33,12 +35,20 @@ export class SyncQueue {
     this.schedule(Math.min(debounceMs, this.firstEdit + maxWaitMs - Date.now()))
   }
 
-  foreground() {
-    if (!this.paused && !this.timer && Date.now() - this.lastStart >= maxWaitMs) void this.request()
+  // Polls respect pauses and backoff. Returning to the app retries immediately.
+  foreground(activated = false) {
+    if (this.current || Date.now() - this.lastStart < foregroundGapMs) return
+    if (!activated && (this.paused || this.timer)) return
+    void this.request()
   }
 
   request(trigger: SyncTrigger = 'automatic'): Promise<void> {
-    if (this.current) return this.current
+    if (this.current) {
+      if (trigger === 'automatic') return this.current
+      // A user action must not be swallowed by a background pass.
+      const stops = this.stops
+      return this.current.then(() => stops === this.stops ? this.request(trigger) : undefined)
+    }
     clearTimeout(this.timer)
     this.timer = undefined
     this.firstEdit = undefined
@@ -73,10 +83,14 @@ export class SyncQueue {
 
   private schedule(delay: number) {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => void this.request(), delay)
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.request()
+    }, delay)
   }
 
   stop() {
+    this.stops++
     this.controller?.abort()
     this.controller = undefined
     this.current = undefined

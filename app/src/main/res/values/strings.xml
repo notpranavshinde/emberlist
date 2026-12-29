@@ -14,7 +14,7 @@
     <string name="onboarding_first_task_title">Your first task</string>
     <string name="onboarding_saved">Your first task is saved.</string>
     <string name="onboarding_view_upcoming">View in Upcoming</string>
-    <string name="onboarding_restored">Workspace restored from Google Drive.</string>
+    <string name="onboarding_restored">Workspace restored.</string>
     <string name="notification_rationale_title">Allow task reminders?</string>
     <string name="notification_rationale_body">Emberlist needs notification access to deliver the reminder you requested. Your task is saved even if you decline.</string>
     <string name="notification_continue">Continue</string>

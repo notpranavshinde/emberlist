@@ -4,7 +4,7 @@ import { inject } from '@vercel/analytics'
 import './index.css'
 import { isAnalyticsEnabled } from './lib/analytics'
 
-const directPublicPaths = new Set(['/plugin', '/privacy', '/terms'])
+const directPublicPaths = new Set(['/privacy', '/terms'])
 if (!window.location.hash && directPublicPaths.has(window.location.pathname)) {
   window.history.replaceState(null, '', `/#${window.location.pathname}${window.location.search}`)
 }

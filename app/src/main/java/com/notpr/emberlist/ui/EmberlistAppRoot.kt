@@ -94,8 +94,8 @@ fun EmberlistAppRoot(openTaskId: String?, onTaskOpened: () -> Unit) {
     )
     val onboardingState by onboardingViewModel.state.collectAsState()
     val restoreState by onboardingViewModel.restoreState.collectAsState()
-    val driveWorkspace by container.settingsRepository.driveWorkspace.collectAsState(
-        initial = com.notpr.emberlist.data.settings.DriveWorkspaceState(null, null, null, false, false)
+    val workspaceBinding by container.settingsRepository.workspaceBinding.collectAsState(
+        initial = com.notpr.emberlist.data.settings.WorkspaceBinding()
     )
     var quickAddRequest by remember { mutableStateOf(QuickAddRequest()) }
     val onboardingFocused = currentRoute == NavRoute.Today.route &&
@@ -110,7 +110,7 @@ fun EmberlistAppRoot(openTaskId: String?, onTaskOpened: () -> Unit) {
     val firstTaskSavedMessage = stringResource(R.string.onboarding_saved)
     val workspaceRestoredMessage = stringResource(R.string.onboarding_restored)
     val viewUpcomingLabel = stringResource(R.string.onboarding_view_upcoming)
-    val driveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+    val authorizationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         onboardingViewModel.handleAuthorizationResult(result.data)
     }
 
@@ -160,12 +160,12 @@ fun EmberlistAppRoot(openTaskId: String?, onTaskOpened: () -> Unit) {
         }
     }
 
-    if (!driveWorkspace.isBound) {
-        GoogleDriveGate(
+    if (!workspaceBinding.isBound) {
+        SignInGate(
             restoreState = restoreState,
             onConnect = {
                 onboardingViewModel.beginRestore { pendingIntent ->
-                    driveLauncher.launch(IntentSenderRequest.Builder(pendingIntent).build())
+                    authorizationLauncher.launch(IntentSenderRequest.Builder(pendingIntent).build())
                 }
             }
         )
@@ -282,7 +282,7 @@ fun EmberlistAppRoot(openTaskId: String?, onTaskOpened: () -> Unit) {
 }
 
 @Composable
-private fun GoogleDriveGate(
+private fun SignInGate(
     restoreState: com.notpr.emberlist.ui.screens.OnboardingRestoreState,
     onConnect: () -> Unit
 ) {
@@ -290,9 +290,9 @@ private fun GoogleDriveGate(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Connect Google Drive", style = MaterialTheme.typography.headlineMedium)
+        Text("Sign in to Emberlist", style = MaterialTheme.typography.headlineMedium)
         Text(
-            "Emberlist uses your Google Drive app data to keep one workspace available across your devices. Google access is required to continue.",
+            "Your Google account identifies your workspace and keeps it up to date across your devices. Emberlist only requests your name, email address and account ID.",
             modifier = Modifier.padding(top = 12.dp, bottom = 20.dp)
         )
         when (restoreState) {

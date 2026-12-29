@@ -18,6 +18,7 @@ const originalEnvironment = { ...process.env };
 const secret = 'test-secret-with-enough-entropy-for-tests';
 
 beforeEach(() => {
+  process.env.EMBERLIST_OWNER_ID = 'account-1';
   process.env.GOOGLE_CLIENT_ID = 'test-client';
   process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
   process.env.EMBERLIST_AUTH_SECRET = secret;
@@ -53,16 +54,25 @@ describe('safeReturnTo', () => {
 describe('encrypted cookie lifetimes', () => {
   it('accepts a current session and rejects missing, expired, and future creation times', () => {
     const now = 2_000_000_000_000;
-    expect(readSession(cookieRequest(setSession({ refreshToken: 'token', accountId: 'account-1', createdAt: now })), secret, now))
-      .toMatchObject({ refreshToken: 'token', accountId: 'account-1', createdAt: now });
-    expect(readSession(cookieRequest(setSession({ refreshToken: 'token', accountId: 'account-1' })), secret, now)).toBeNull();
+    expect(readSession(cookieRequest(setSession({ accountId: 'account-1', createdAt: now })), secret, now))
+      .toMatchObject({ accountId: 'account-1', createdAt: now });
+    expect(readSession(cookieRequest(setSession({ accountId: 'account-1' })), secret, now)).toBeNull();
     expect(readSession(cookieRequest(setSession({
       refreshToken: 'token',
       accountId: 'account-1',
       createdAt: now - SESSION_MAX_AGE_SECONDS * 1000 - 1,
     })), secret, now)).toBeNull();
-    expect(readSession(cookieRequest(setSession({ refreshToken: 'token', accountId: 'account-1', createdAt: now + 1 })), secret, now))
+    expect(readSession(cookieRequest(setSession({ accountId: 'account-1', createdAt: now + 1 })), secret, now))
       .toBeNull();
+  });
+
+  it('rejects previous credentials, accounts other than the owner and an unconfigured owner', () => {
+    const current = { accountId: 'account-1', createdAt: Date.now() };
+    const read = value => readSession(cookieRequest(setSession(value)), secret);
+    expect(read({ ...current, refreshToken: 'old' })).toBeNull();
+    expect(read({ ...current, accountId: 'someone-else' })).toBeNull();
+    delete process.env.EMBERLIST_OWNER_ID;
+    expect(read(current)).toBeNull();
   });
 
   it('accepts current OAuth state and rejects expired and future state', () => {
@@ -89,6 +99,9 @@ describe('OAuth endpoints', () => {
 
     await startHandler(req, res);
 
+    const params = new URL(res.getHeader('Location')).searchParams;
+    expect(params.get('scope')).toBe('openid email profile');
+    expect(params.has('access_type')).toBe(false);
     const state = readOAuthState(cookieRequest(cookiePair(res, OAUTH_STATE_COOKIE)), secret);
     expect(state?.returnTo).toBe('/#/today');
     expect(res.statusCode).toBe(302);
@@ -139,7 +152,6 @@ describe('OAuth endpoints', () => {
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({
         access_token: 'access',
-        refresh_token: 'refresh',
       }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
         sub: 'account-1',
@@ -154,7 +166,7 @@ describe('OAuth endpoints', () => {
     expect(res.getHeader('Location')).toBe('/#/settings?googleAuth=connected');
     expect(cookiePair(res, SESSION_COOKIE)).toMatch(new RegExp(`^${SESSION_COOKIE}=`));
     expect(readSession(cookieRequest(cookiePair(res, SESSION_COOKIE)), secret))
-      .toMatchObject({ refreshToken: 'refresh', accountId: 'account-1', email: 'friend@example.test' });
+      .toMatchObject({ accountId: 'account-1', email: 'friend@example.test' });
   });
 });
 

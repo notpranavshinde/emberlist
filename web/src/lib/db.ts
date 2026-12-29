@@ -1,16 +1,26 @@
-import { openDB, type IDBPDatabase, type IDBPObjectStore, type IDBPTransaction } from 'idb';
+import { openDB, type IDBPDatabase, type IDBPTransaction } from 'idb';
 import type { SyncPayload } from '../types/sync';
-import { reconcileLocalPersistPayload } from './localSync';
+import {
+    applyChange, applyLocalEdit, COLLECTIONS, diffWorkspace, hasContent, rebaseWorkspace,
+    type WorkspaceChange,
+} from './rebase';
+import { repairReferences } from './repairReferences';
 import { createEmptySyncPayload, ensureSyncPayload } from './syncPayload';
+import { repairRecurringTasks } from './workspace';
 import { sameEntity, sameWorkspace } from './workspaceContent';
 
 const DB_NAME = 'emberlist_db';
 const DB_VERSION = 1;
 const ACCOUNT_BINDING_KEY = 'accountBinding';
-const MUTATION_GENERATION_KEY = 'mutationGeneration';
-const UPLOADED_GENERATION_KEY = 'uploadedGeneration';
+// The last state the server confirmed, and the one mutation that may be in flight.
+const BASELINE_KEY = 'cloudBaseline';
+const MUTATION_KEY = 'cloudMutation';
+const BACKUP_PREFIX = 'backup:';
+const LEGACY_KEYS = ['mutationGeneration', 'uploadedGeneration'];
 const ENTITY_STORES = ['projects', 'sections', 'tasks', 'reminders', 'locations'] as const;
 const WORKSPACE_STORES = [...ENTITY_STORES, 'metadata'] as const;
+// Leave room in the HTTP envelope for separators and collection names.
+export const MAX_MUTATION_BYTES = 4 * 1024 * 1024;
 
 type WorkspaceTransaction<Mode extends 'readonly' | 'readwrite'> =
     IDBPTransaction<unknown, typeof WORKSPACE_STORES, Mode>;
@@ -25,8 +35,8 @@ export type AccountBinding = {
 
 export type WorkspaceMetadata = {
     binding: AccountBinding | null;
-    mutationGeneration: number;
-    uploadedGeneration: number;
+    revision: number | null;
+    pending: boolean;
 };
 
 export type WorkspaceSnapshot = {
@@ -34,12 +44,28 @@ export type WorkspaceSnapshot = {
     metadata: WorkspaceMetadata;
 };
 
-export type CommitSnapshotOptions = {
-    dirty: boolean;
-    expectedBinding: AccountBinding | null;
-    bind?: AccountBinding;
-    uploadedGeneration?: number;
+export type PendingMutation = {
+    mutationId: string;
+    baseRevision: number;
+    // Stored serialized so a retry sends exactly the same request.
+    body: string;
 };
+
+export type WorkspaceDelta = {
+    revision: number;
+    reset: boolean;
+    payload: SyncPayload;
+    removed: WorkspaceChange['removed'];
+};
+
+export type WorkspaceBackup = {
+    key: string;
+    accountId: string;
+    createdAt: number;
+    payload: SyncPayload;
+};
+
+type Baseline = { revision: number; payload: SyncPayload };
 
 export class WorkspaceBindingChangedError extends Error {
     constructor() {
@@ -72,35 +98,192 @@ export class EmberlistDB {
         }
     }
 
-    async readSnapshot(): Promise<WorkspaceSnapshot> {
+    private async transact<Mode extends 'readonly' | 'readwrite', Result>(
+        mode: Mode,
+        run: (tx: WorkspaceTransaction<Mode>) => Promise<Result>,
+    ): Promise<Result> {
         if (!this.db) await this.init();
-        const tx = this.db!.transaction(WORKSPACE_STORES, 'readonly');
-        const [payload, metadata] = await Promise.all([
-            readPayload(tx),
-            readMetadata(tx.objectStore('metadata')),
-            tx.done,
-        ]);
-        return { payload, metadata };
+        const tx = this.db!.transaction(WORKSPACE_STORES, mode) as WorkspaceTransaction<Mode>;
+        const work = run(tx).catch(error => {
+            // Requests such as put() may throw before IndexedDB can abort on its own.
+            try {
+                if (mode === 'readwrite') tx.abort();
+            } catch {
+                // A failed request may already have aborted the transaction.
+            }
+            throw error;
+        });
+        const [result] = await Promise.all([work, tx.done]);
+        return result;
     }
 
-    async commitSnapshot(incoming: SyncPayload, options: CommitSnapshotOptions): Promise<WorkspaceSnapshot> {
-        if (!this.db) await this.init();
-        const normalizedIncoming = ensureSyncPayload(incoming, 'Local workspace payload');
-        const tx = this.db!.transaction(WORKSPACE_STORES, 'readwrite');
-        const [snapshot] = await Promise.all([commitInTransaction(tx, normalizedIncoming, options), tx.done]);
-        return snapshot;
+    async readSnapshot(): Promise<WorkspaceSnapshot> {
+        return this.transact('readonly', async tx => {
+            const [payload, binding, baseline, mutation] = await Promise.all([
+                readPayload(tx),
+                readBinding(tx),
+                readValue<Baseline>(tx, BASELINE_KEY),
+                readValue<PendingMutation>(tx, MUTATION_KEY),
+            ]);
+            return toSnapshot(payload, binding, baseline, mutation);
+        });
+    }
+
+    /** Commits the edit from base to next. Returns what this commit alone changed, for undo. */
+    async commit(next: SyncPayload, base: SyncPayload, expectedBinding: AccountBinding | null) {
+        const normalized = ensureSyncPayload(next, 'Local workspace payload');
+        return this.transact('readwrite', async tx => {
+            const [stored, binding, baseline, mutation] = await Promise.all([
+                readPayload(tx, normalized.deviceId || undefined),
+                readBinding(tx),
+                readValue<Baseline>(tx, BASELINE_KEY),
+                readValue<PendingMutation>(tx, MUTATION_KEY),
+            ]);
+            requireBinding(binding, expectedBinding);
+            const edited = applyLocalEdit(stored, base, normalized);
+            const after = sameWorkspace(stored, edited.payload) ? stored : edited.payload;
+            if (after !== stored) await writePayload(tx, stored, after);
+            return { snapshot: toSnapshot(after, binding, baseline, mutation), before: stored, after };
+        });
+    }
+
+    async readSyncState(expectedBinding: AccountBinding | null) {
+        return this.transact('readonly', async tx => {
+            const [binding, baseline, mutation] = await Promise.all([
+                readBinding(tx),
+                readValue<Baseline>(tx, BASELINE_KEY),
+                readValue<PendingMutation>(tx, MUTATION_KEY),
+            ]);
+            requireBinding(binding, expectedBinding);
+            return { revision: baseline?.revision ?? null, mutation: mutation ?? null };
+        });
+    }
+
+    /**
+     * Advances the confirmed baseline and rebases local edits onto it. `acknowledged` is the
+     * mutation this delta answers; `bind` claims an unbound cache at first bootstrap.
+     */
+    async applyRemote(
+        expectedBinding: AccountBinding | null,
+        delta: WorkspaceDelta,
+        options: { bind: AccountBinding; acknowledged?: PendingMutation },
+    ) {
+        const unchanged = { repairedCount: 0, removedDuplicateCount: 0, backedUp: false };
+        return this.transact('readwrite', async tx => {
+            const store = tx.objectStore('metadata');
+            const [binding, baseline, mutation] = await Promise.all([
+                readBinding(tx),
+                readValue<Baseline>(tx, BASELINE_KEY),
+                readValue<PendingMutation>(tx, MUTATION_KEY),
+            ]);
+            requireBinding(binding, expectedBinding);
+            const { acknowledged } = options;
+            if (acknowledged && mutation?.mutationId === acknowledged.mutationId) await store.delete(MUTATION_KEY);
+            if (baseline && !delta.reset) {
+                // Another tab may already have moved the baseline past this response.
+                if (delta.revision < baseline.revision) return unchanged;
+                if (!acknowledged && delta.revision === baseline.revision && !hasContent(delta.payload) &&
+                    !Object.keys(delta.removed).length) return unchanged;
+            }
+
+            const stored = await readPayload(tx);
+            const accountId = options.bind.accountId;
+            let remote = delta.payload;
+            let current: SyncPayload;
+            let backedUp = false;
+
+            if (!baseline) {
+                if (!delta.reset) throw new Error('A full workspace is required for the first sync.');
+                if (binding && delta.revision === 0) {
+                    current = stored; // Seed the empty server from this account's cache.
+                } else {
+                    backedUp = hasContent(stored) && !sameWorkspace(stored, remote);
+                    current = remote;
+                }
+            } else {
+                const sent = acknowledged && acknowledged.baseRevision === baseline.revision
+                    ? JSON.parse(acknowledged.body) as WorkspaceChange : null;
+                const assumed = sent ? applyChange(baseline.payload, sent) : baseline.payload;
+                if (!delta.reset) {
+                    remote = applyChange(assumed, { changes: delta.payload, removed: delta.removed });
+                }
+                const edited = diffWorkspace(assumed, stored) !== null;
+                current = edited ? repairReferences(rebaseWorkspace(assumed, stored, remote)) : remote;
+                // A server that went backwards, or won over edits made before its first revision.
+                backedUp = hasContent(stored) && (delta.revision < baseline.revision
+                    || (edited && !sent && baseline.revision === 0 && overrides(stored, current)));
+            }
+
+            if (backedUp) await putBackup(tx, accountId, stored);
+            const repaired = repairRecurringTasks({ ...current, deviceId: stored.deviceId });
+            if (!sameWorkspace(stored, repaired.payload)) await writePayload(tx, stored, repaired.payload);
+            await store.put({ revision: delta.revision, payload: remote } satisfies Baseline, BASELINE_KEY);
+            await Promise.all(LEGACY_KEYS.map(key => store.delete(key)));
+            if (!binding) {
+                await store.put(options.bind, ACCOUNT_BINDING_KEY);
+                await store.put(stored.deviceId, 'deviceId');
+            }
+            return { repairedCount: repaired.repairedCount, removedDuplicateCount: repaired.removedDuplicateCount, backedUp };
+        });
+    }
+
+    /** Persists the next outgoing mutation before it is sent, or returns the one already in flight. */
+    async prepareMutation(expectedBinding: AccountBinding | null, maxBytes = MAX_MUTATION_BYTES) {
+        return this.transact('readwrite', async tx => {
+            const [payload, binding, baseline, inFlight] = await Promise.all([
+                readPayload(tx),
+                readBinding(tx),
+                readValue<Baseline>(tx, BASELINE_KEY),
+                readValue<PendingMutation>(tx, MUTATION_KEY),
+            ]);
+            requireBinding(binding, expectedBinding);
+            let mutation = inFlight ?? null;
+            const change = !mutation && baseline ? diffWorkspace(baseline.payload, payload) : null;
+            if (change && baseline) {
+                const mutationId = crypto.randomUUID();
+                mutation = {
+                    mutationId,
+                    baseRevision: baseline.revision,
+                    body: JSON.stringify({ baseRevision: baseline.revision, mutationId, ...takeBatch(change, maxBytes) }),
+                };
+                await tx.objectStore('metadata').put(mutation, MUTATION_KEY);
+            }
+            return { mutation, snapshot: toSnapshot(payload, binding, baseline, mutation ?? undefined) };
+        });
+    }
+
+    async discardMutation(mutationId: string) {
+        await this.transact('readwrite', async tx => {
+            const mutation = await readValue<PendingMutation>(tx, MUTATION_KEY);
+            if (mutation?.mutationId === mutationId) await tx.objectStore('metadata').delete(MUTATION_KEY);
+        });
     }
 
     async clearWorkspace(expectedBinding: AccountBinding | null) {
-        if (!this.db) await this.init();
-        const tx = this.db!.transaction(WORKSPACE_STORES, 'readwrite');
-        await Promise.all([clearInTransaction(tx, expectedBinding, false), tx.done]);
+        await this.transact('readwrite', tx => clearInTransaction(tx, expectedBinding, false));
     }
 
     async clearSyncedWorkspace(expectedBinding: AccountBinding) {
-        if (!this.db) await this.init();
-        const tx = this.db!.transaction(WORKSPACE_STORES, 'readwrite');
-        await Promise.all([clearInTransaction(tx, expectedBinding, true), tx.done]);
+        await this.transact('readwrite', tx => clearInTransaction(tx, expectedBinding, true));
+    }
+
+    async listBackups(accountId: string): Promise<WorkspaceBackup[]> {
+        return this.transact('readonly', async tx => {
+            const store = tx.objectStore('metadata');
+            const keys = (await store.getAllKeys()).map(String).filter(key => key.startsWith(BACKUP_PREFIX));
+            const backups = await Promise.all(keys.map(async key => ({
+                ...(await store.get(key) as Omit<WorkspaceBackup, 'key'>), key,
+            })));
+            return backups.filter(backup => backup.accountId === accountId)
+                .sort((a, b) => b.createdAt - a.createdAt);
+        });
+    }
+
+    async deleteBackup(key: string) {
+        if (!key.startsWith(BACKUP_PREFIX)) return;
+        await this.transact('readwrite', async tx => {
+            await tx.objectStore('metadata').delete(key);
+        });
     }
 
     async reset() {
@@ -142,112 +325,122 @@ async function readPayload(
     }, 'Local workspace payload');
 }
 
-async function readMetadata(
-    store: IDBPObjectStore<unknown, ArrayLike<string>, 'metadata', 'readonly' | 'readwrite'>,
-): Promise<WorkspaceMetadata> {
-    const [binding, mutationGeneration, uploadedGeneration] = await Promise.all([
-        store.get(ACCOUNT_BINDING_KEY),
-        store.get(MUTATION_GENERATION_KEY),
-        store.get(UPLOADED_GENERATION_KEY),
-    ]);
+async function readValue<Value>(
+    tx: WorkspaceTransaction<'readonly' | 'readwrite'>,
+    key: string,
+): Promise<Value | undefined> {
+    return await tx.objectStore('metadata').get(key) as Value | undefined;
+}
+
+async function readBinding(tx: WorkspaceTransaction<'readonly' | 'readwrite'>) {
+    const binding = await readValue<unknown>(tx, ACCOUNT_BINDING_KEY);
+    return isAccountBinding(binding) ? binding : null;
+}
+
+function requireBinding(actual: AccountBinding | null, expected: AccountBinding | null) {
+    if (!sameBinding(actual, expected)) throw new WorkspaceBindingChangedError();
+}
+
+function isPending(payload: SyncPayload, binding: AccountBinding | null, baseline?: Baseline, mutation?: PendingMutation) {
+    if (!binding) return false;
+    if (mutation) return true;
+    return baseline ? diffWorkspace(baseline.payload, payload) !== null : hasContent(payload);
+}
+
+function toSnapshot(
+    payload: SyncPayload,
+    binding: AccountBinding | null,
+    baseline?: Baseline,
+    mutation?: PendingMutation,
+): WorkspaceSnapshot {
     return {
-        binding: isAccountBinding(binding) ? binding : null,
-        mutationGeneration: typeof mutationGeneration === 'number' ? mutationGeneration : 0,
-        uploadedGeneration: typeof uploadedGeneration === 'number' ? uploadedGeneration : 0,
+        payload,
+        metadata: {
+            binding,
+            revision: baseline?.revision ?? null,
+            pending: isPending(payload, binding, baseline, mutation),
+        },
     };
+}
+
+// True when a row this browser held was replaced by a different one.
+function overrides(stored: SyncPayload, current: SyncPayload) {
+    return COLLECTIONS.some(name => {
+        const next = new Map<string, { id: string }>(current[name].map(row => [row.id, row]));
+        return stored[name].some(row => !next.has(row.id) || !sameEntity<{ id: string }>(row, next.get(row.id)!));
+    });
+}
+
+// Sends parents first; whatever does not fit goes in the following mutation.
+function takeBatch(change: WorkspaceChange, maxBytes: number): WorkspaceChange {
+    const encoder = new TextEncoder();
+    const batch: Record<'changes' | 'removed', Record<string, unknown[]>> = { changes: {}, removed: {} };
+    let bytes = 0;
+    for (const kind of ['changes', 'removed'] as const) {
+        for (const name of COLLECTIONS) {
+            for (const entry of change[kind][name] ?? []) {
+                bytes += encoder.encode(JSON.stringify(entry)).length;
+                if (bytes > maxBytes && (Object.keys(batch.changes).length || Object.keys(batch.removed).length)) {
+                    return batch as WorkspaceChange;
+                }
+                (batch[kind][name] ??= []).push(entry);
+            }
+        }
+    }
+    return batch as WorkspaceChange;
+}
+
+async function putBackup(tx: WorkspaceTransaction<'readwrite'>, accountId: string, payload: SyncPayload) {
+    const createdAt = Date.now();
+    await tx.objectStore('metadata').put(
+        { accountId, createdAt, payload },
+        `${BACKUP_PREFIX}${createdAt}:${crypto.randomUUID()}`,
+    );
 }
 
 async function writePayload(tx: WorkspaceTransaction<'readwrite'>, previous: SyncPayload, payload: SyncPayload) {
     const metadata = tx.objectStore('metadata');
-    try {
-        await Promise.all([
-            ...ENTITY_STORES.map(async name => {
-                const store = tx.objectStore(name);
-                const before = new Map(previous[name].map(entity => [entity.id, entity] as const));
-                const writes: Promise<unknown>[] = [];
-                for (const entity of payload[name]) {
-                    const stored = before.get(entity.id);
-                    if (!stored || !sameEntity(entity, stored)) writes.push(store.put(entity));
-                    before.delete(entity.id);
-                }
-                for (const id of before.keys()) writes.push(store.delete(id));
-                await Promise.all(writes);
-            }),
-            metadata.put(payload.deviceId, 'deviceId'),
-            metadata.put(payload.schemaVersion, 'schemaVersion'),
-            metadata.put(payload.exportedAt, 'lastSync'),
-        ]);
-    } catch (error) {
-        // Requests such as put() may throw before IndexedDB can abort on its own.
-        try {
-            tx.abort();
-        } catch {
-            // A failed request may already have aborted the transaction.
-        }
-        throw error;
-    }
-}
-
-async function commitInTransaction(
-    tx: WorkspaceTransaction<'readwrite'>,
-    incoming: SyncPayload,
-    options: CommitSnapshotOptions,
-): Promise<WorkspaceSnapshot> {
-    const store = tx.objectStore('metadata');
-    const [storedPayload, metadata] = await Promise.all([
-        readPayload(tx, incoming.deviceId || undefined),
-        readMetadata(store),
+    await Promise.all([
+        ...ENTITY_STORES.map(async name => {
+            const store = tx.objectStore(name);
+            const before = new Map(previous[name].map(entity => [entity.id, entity] as const));
+            const writes: Promise<unknown>[] = [];
+            for (const entity of payload[name]) {
+                const stored = before.get(entity.id);
+                if (!stored || !sameEntity(entity, stored)) writes.push(store.put(entity));
+                before.delete(entity.id);
+            }
+            for (const id of before.keys()) writes.push(store.delete(id));
+            await Promise.all(writes);
+        }),
+        metadata.put(payload.deviceId, 'deviceId'),
+        metadata.put(payload.schemaVersion, 'schemaVersion'),
+        metadata.put(payload.exportedAt, 'lastSync'),
     ]);
-    if (!sameBinding(metadata.binding, options.expectedBinding)
-        || (options.bind && metadata.binding && !sameBinding(metadata.binding, options.bind))) {
-        throw new WorkspaceBindingChangedError();
-    }
-
-    const reconciled = reconcileLocalPersistPayload(storedPayload, incoming);
-    const changed = !sameWorkspace(storedPayload, reconciled.payload);
-    const repaired = reconciled.repairedCount > 0 || reconciled.removedDuplicateCount > 0;
-    const matchesUploadedGeneration = options.uploadedGeneration === metadata.mutationGeneration;
-    const uploadedWorkspaceMatches = matchesUploadedGeneration && sameWorkspace(reconciled.payload, incoming);
-    // An upload can match the generation but still omit content pulled by another tab.
-    const unacknowledgedContent = matchesUploadedGeneration && !uploadedWorkspaceMatches
-        && metadata.mutationGeneration === metadata.uploadedGeneration;
-    const markDirty = (changed && (options.dirty || repaired)) || unacknowledgedContent;
-    const writes: Promise<unknown>[] = [];
-    if (changed) {
-        writes.push(writePayload(tx, storedPayload, reconciled.payload));
-    }
-    if (markDirty) {
-        metadata.mutationGeneration += 1;
-        writes.push(store.put(metadata.mutationGeneration, MUTATION_GENERATION_KEY));
-    } else if (uploadedWorkspaceMatches && metadata.uploadedGeneration !== metadata.mutationGeneration) {
-        metadata.uploadedGeneration = metadata.mutationGeneration;
-        writes.push(store.put(metadata.uploadedGeneration, UPLOADED_GENERATION_KEY));
-    }
-    if (options.bind && !metadata.binding) {
-        metadata.binding = options.bind;
-        writes.push(store.put(options.bind, ACCOUNT_BINDING_KEY));
-        if (!changed) {
-            writes.push(store.put(storedPayload.deviceId, 'deviceId'));
-        }
-    }
-    await Promise.all(writes);
-
-    return { payload: changed ? reconciled.payload : storedPayload, metadata };
 }
 
+// Private backups outlive the cache so a sign-out cannot destroy them.
 async function clearInTransaction(
     tx: WorkspaceTransaction<'readwrite'>,
     expectedBinding: AccountBinding | null,
     requireSynced: boolean,
 ) {
-    const metadata = await readMetadata(tx.objectStore('metadata'));
-    if (!sameBinding(metadata.binding, expectedBinding)) {
-        throw new WorkspaceBindingChangedError();
-    }
-    if (requireSynced && metadata.mutationGeneration !== metadata.uploadedGeneration) {
+    const [payload, binding, baseline, mutation] = await Promise.all([
+        readPayload(tx),
+        readBinding(tx),
+        readValue<Baseline>(tx, BASELINE_KEY),
+        readValue<PendingMutation>(tx, MUTATION_KEY),
+    ]);
+    requireBinding(binding, expectedBinding);
+    if (requireSynced && isPending(payload, binding, baseline, mutation)) {
         throw new Error('Sync your local changes before switching Google accounts.');
     }
-    await Promise.all(WORKSPACE_STORES.map(name => tx.objectStore(name).clear()));
+    const metadata = tx.objectStore('metadata');
+    const keys = (await metadata.getAllKeys()).map(String).filter(key => !key.startsWith(BACKUP_PREFIX));
+    await Promise.all([
+        ...ENTITY_STORES.map(name => tx.objectStore(name).clear()),
+        ...keys.map(key => metadata.delete(key)),
+    ]);
 }
 
 export function sameBinding(left: AccountBinding | null, right: AccountBinding | null): boolean {

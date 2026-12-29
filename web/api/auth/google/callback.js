@@ -6,6 +6,7 @@ import {
   getConfig,
   getOrigin,
   handleApiError,
+  isOwner,
   readOAuthState,
   redirect,
   safeReturnTo,
@@ -55,10 +56,13 @@ export default async function handler(req, res) {
       profileError.statusCode = 400;
       throw profileError;
     }
+    if (!isOwner(profile.accountId)) {
+      redirect(res, '/#/settings?syncError=owner_required');
+      return;
+    }
     setSessionCookie(
       res,
       {
-        refreshToken: tokens.refresh_token,
         accountId: profile.accountId,
         email: profile.email,
         name: profile.name,

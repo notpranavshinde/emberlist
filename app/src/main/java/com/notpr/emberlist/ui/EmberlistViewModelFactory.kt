@@ -47,11 +47,11 @@ class EmberlistViewModelFactory(private val container: AppContainer) : ViewModel
             modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
                 SettingsViewModel(
                     container.appContext,
-                    container.backupManager,
+                    container.repository,
                     container.settingsRepository,
                     container.syncStatusTracker,
                     container.onboardingAnalytics,
-                    container.driveConnectAndSync,
+                    container.cloudSync,
                     container.reminderScheduler,
                     container.onboardingRepository
                 )
@@ -60,7 +60,7 @@ class EmberlistViewModelFactory(private val container: AppContainer) : ViewModel
                     container.appContext,
                     container.onboardingRepository,
                     container.repository,
-                    container.driveConnectAndSync,
+                    container.cloudSync,
                     container.onboardingAnalytics
                 )
             modelClass.isAssignableFrom(ActivityViewModel::class.java) ->

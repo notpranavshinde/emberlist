@@ -45,11 +45,10 @@ fun SettingsScreen(padding: PaddingValues) {
     val container = LocalAppContainer.current
     val viewModel: SettingsViewModel = viewModel(factory = EmberlistViewModelFactory(container))
     val settings by viewModel.settings.collectAsState()
-    val driveWorkspace by viewModel.driveWorkspace.collectAsState()
+    val workspaceBinding by viewModel.workspaceBinding.collectAsState()
     val syncRuntimeStatus by viewModel.syncRuntimeStatus.collectAsState()
     val syncUiState by viewModel.syncUiState.collectAsState()
     val syncNow = rememberSyncNow(viewModel)
-    var showReplaceCorruptCloud by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -62,8 +61,8 @@ fun SettingsScreen(padding: PaddingValues) {
         SectionHeader(text = "Cloud sync")
         InfoRow(
             label = "Account",
-            value = driveWorkspace.email
-                ?: driveWorkspace.displayName
+            value = workspaceBinding.email
+                ?: workspaceBinding.displayName
                 ?: "Not connected"
         )
         InfoRow(
@@ -73,7 +72,7 @@ fun SettingsScreen(padding: PaddingValues) {
         InfoRow(
             label = "Status",
             value = syncStatusText(
-                driveConnected = driveWorkspace.isBound,
+                connected = workspaceBinding.isBound,
                 runtimeStatus = syncRuntimeStatus
             )
         )
@@ -91,11 +90,6 @@ fun SettingsScreen(padding: PaddingValues) {
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(top = 8.dp)
             )
-            if (error.contains("invalid or corrupted", ignoreCase = true)) {
-                TextButton(onClick = { showReplaceCorruptCloud = true }) {
-                    Text("Replace unreadable cloud workspace")
-                }
-            }
         }
         if (syncUiState.error == null) {
             syncRuntimeStatus.lastError?.let { error ->
@@ -117,7 +111,7 @@ fun SettingsScreen(padding: PaddingValues) {
             }
             Button(
                 onClick = syncNow,
-                enabled = driveWorkspace.isBound && !syncUiState.isSyncing,
+                enabled = workspaceBinding.isBound && !syncUiState.isSyncing,
                 modifier = Modifier.weight(1f)
             ) {
                 if (syncUiState.isSyncing) {
@@ -156,34 +150,6 @@ fun SettingsScreen(padding: PaddingValues) {
             }
         )
     }
-
-    if (showReplaceCorruptCloud) {
-        AlertDialog(
-            onDismissRequest = { showReplaceCorruptCloud = false },
-            title = { Text("Replace unreadable cloud workspace?") },
-            text = {
-                Text(
-                    "This uploads this device's workspace over the unreadable " +
-                        "Google Drive copy."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.replaceCorruptCloudWorkspace()
-                        showReplaceCorruptCloud = false
-                    }
-                ) {
-                    Text("Replace cloud copy")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showReplaceCorruptCloud = false }) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
 }
 
 @Composable
@@ -201,10 +167,10 @@ internal fun rememberSyncNow(viewModel: SettingsViewModel): () -> Unit {
 }
 
 private fun syncStatusText(
-    driveConnected: Boolean,
+    connected: Boolean,
     runtimeStatus: com.notpr.emberlist.data.sync.SyncRuntimeStatus
 ): String {
-    if (!driveConnected) return "Not connected"
+    if (!connected) return "Not connected"
     return when {
         runtimeStatus.isSyncing -> "Syncing"
         !runtimeStatus.isOnline -> "Offline"

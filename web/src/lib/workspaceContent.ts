@@ -1,11 +1,10 @@
 import type { SyncPayload } from '../types/sync'
 
-// Sync entities contain only scalar fields. Include tombstones and optional fields.
+// Sync entities contain only scalar fields. An absent optional field equals null.
 export function sameEntity<T extends { id: string }>(a: T, b: T): boolean {
   if (a === b) return true
-  const keys = Object.keys(a) as (keyof T)[]
-  return keys.length === Object.keys(b).length &&
-    keys.every(key => Object.hasOwn(b, key) && a[key] === b[key])
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof T>
+  return [...keys].every(key => (a[key] ?? null) === (b[key] ?? null))
 }
 
 function sameRows<T extends { id: string }>(a: T[], b: T[]): boolean {

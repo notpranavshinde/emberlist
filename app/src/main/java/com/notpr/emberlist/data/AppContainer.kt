@@ -9,17 +9,18 @@ import com.notpr.emberlist.data.settings.SettingsRepository
 import com.notpr.emberlist.data.analytics.OnboardingAnalytics
 import com.notpr.emberlist.data.analytics.ProductActivityAnalyticsBridge
 import com.notpr.emberlist.data.onboarding.OnboardingRepository
-import com.notpr.emberlist.data.sync.DriveAuthManager
-import com.notpr.emberlist.data.sync.DriveSyncService
-import com.notpr.emberlist.data.sync.DriveConnectAndSyncUseCase
+import com.notpr.emberlist.data.sync.CloudSyncResult
+import com.notpr.emberlist.data.sync.CloudSyncUseCase
+import com.notpr.emberlist.data.sync.GoogleAuthManager
 import com.notpr.emberlist.data.sync.observeAppForeground
 import com.notpr.emberlist.data.sync.observeNetworkConnectivity
 import com.notpr.emberlist.data.sync.observeSyncInvalidations
 import com.notpr.emberlist.data.sync.SyncCoordinator
-import com.notpr.emberlist.data.sync.SyncManager
 import com.notpr.emberlist.data.sync.SyncStatusTracker
+import com.notpr.emberlist.data.sync.WorkspaceCache
+import com.notpr.emberlist.data.sync.WorkspaceSyncService
 import com.notpr.emberlist.ui.UndoController
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
@@ -45,30 +46,26 @@ class AppContainer(context: Context) {
 
     val reminderScheduler = ReminderScheduler(appContext, repository)
     val backupManager = BackupManager(database)
-    val driveAuthManager = DriveAuthManager(appContext)
-    val syncManager = SyncManager()
     val syncStatusTracker = SyncStatusTracker()
-    val driveSyncService = DriveSyncService(
-        context = appContext,
-        payloadStore = backupManager,
-        syncManager = syncManager
+    private val workspaceCache = WorkspaceCache(
+        database = database,
+        saveRecoveryCopy = { backupManager.exportToFile(appContext) }
     )
-    val driveConnectAndSync = DriveConnectAndSyncUseCase(
-        authManager = driveAuthManager,
-        syncService = driveSyncService,
+    val cloudSync = CloudSyncUseCase(
+        authorizer = GoogleAuthManager(appContext),
+        syncService = WorkspaceSyncService(workspaceCache),
+        cache = workspaceCache,
         settingsRepository = settingsRepository,
         statusTracker = syncStatusTracker,
         refreshReminder = reminderScheduler::refreshFromSync
     )
     val syncCoordinator = SyncCoordinator(
         context = appContext,
-        settingsFlow = combine(settingsRepository.settings, settingsRepository.driveWorkspace) { settings, workspace ->
-            settings.copy(syncEnabled = settings.syncEnabled && workspace.isBound)
-        },
+        enabledFlow = settingsRepository.workspaceBinding.map { it.isBound },
         invalidationFlow = database.observeSyncInvalidations(),
-        onPendingChanges = {
-            settingsRepository.recordDrivePendingChanges { syncStatusTracker.state.value.hasPendingLocalChanges }
-        },
+        hasLocalChanges = workspaceCache::hasLocalChanges,
+        sync = { cloudSync.runBackgroundSync() == CloudSyncResult.Success },
+        serverEvents = cloudSync::listenForServerEvents,
         foregroundFlow = observeAppForeground(),
         onlineFlow = observeNetworkConnectivity(appContext),
         statusTracker = syncStatusTracker

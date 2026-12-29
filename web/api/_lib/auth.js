@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 
 export const SESSION_COOKIE = '__Host-emberlist_session';
 export const OAUTH_STATE_COOKIE = '__Host-emberlist_oauth_state';
-export const SCOPES = 'openid email profile https://www.googleapis.com/auth/drive.appdata';
+export const SCOPES = 'openid email profile';
 
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 export const STATE_MAX_AGE_SECONDS = 60 * 10;
@@ -137,18 +137,22 @@ export function clearAuthCookies(res) {
   clearCookie(res, OAUTH_STATE_COOKIE);
 }
 
+export function isOwner(accountId) {
+  const owner = process.env.EMBERLIST_OWNER_ID?.trim();
+  return Boolean(owner) && accountId === owner;
+}
+
 export function readSession(req, secret, now = Date.now()) {
   const session = readEncryptedCookie(req, SESSION_COOKIE, secret);
   if (
     !session
-    || typeof session.refreshToken !== 'string'
-    || !session.refreshToken
+    || !isOwner(session.accountId)
+    || session.refreshToken !== undefined
     || typeof session.accountId !== 'string'
     || !session.accountId
     || !hasValidCreatedAt(session, SESSION_MAX_AGE_SECONDS, now)
   ) return null;
   return {
-    refreshToken: session.refreshToken,
     accountId: session.accountId,
     email: typeof session.email === 'string' ? session.email : null,
     name: typeof session.name === 'string' ? session.name : null,
@@ -176,7 +180,7 @@ export function requireSession(req) {
   const { cookieSecret } = getConfig();
   const session = readSession(req, cookieSecret);
   if (!session) {
-    const error = new Error('Google Drive sign-in is required.');
+    const error = new Error('Owner sign-in is required.');
     error.statusCode = 401;
     throw error;
   }
@@ -233,10 +237,8 @@ function hasValidCreatedAt(value, maxAgeSeconds, now) {
 export function buildGoogleAuthUrl({ origin, state }) {
   const { clientId } = getConfig();
   const params = new URLSearchParams({
-    access_type: 'offline',
     client_id: clientId,
-    include_granted_scopes: 'true',
-    prompt: 'consent',
+    prompt: 'select_account',
     redirect_uri: `${origin}/api/auth/google/callback`,
     response_type: 'code',
     scope: SCOPES,
@@ -263,41 +265,12 @@ export async function exchangeCodeForTokens({ code, origin }) {
   if (!response.ok) {
     throwGoogleError('exchange authorization code', response.status, body);
   }
-  if (typeof body.refresh_token !== 'string' || !body.refresh_token) {
-    const error = new Error('Google did not return a refresh token. Reconnect and approve offline access.');
-    error.statusCode = 400;
-    throw error;
-  }
   if (typeof body.access_token !== 'string' || !body.access_token) {
     const error = new Error('Google did not return an access token.');
     error.statusCode = 400;
     throw error;
   }
   return body;
-}
-
-export async function refreshAccessToken(refreshToken) {
-  const { clientId, clientSecret } = getConfig();
-  const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-    }),
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throwGoogleError('refresh Google access token', response.status, body);
-  }
-  if (typeof body.access_token !== 'string' || !body.access_token) {
-    const error = new Error('Google did not return a refreshed access token.');
-    error.statusCode = 401;
-    throw error;
-  }
-  return body.access_token;
 }
 
 export async function fetchGoogleProfile(accessToken) {
@@ -316,18 +289,6 @@ export async function fetchGoogleProfile(accessToken) {
     name: typeof body.name === 'string' ? body.name : null,
     emailVerified: body.email_verified === true,
   };
-}
-
-export async function revokeGoogleToken(token) {
-  if (!token) return;
-  const response = await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(token)}`, {
-    method: 'POST',
-  });
-  if (!response.ok && response.status !== 400) {
-    const error = new Error('Google access could not be revoked. Connect to the internet and try again.');
-    error.statusCode = 502;
-    throw error;
-  }
 }
 
 export function handleApiError(res, error) {

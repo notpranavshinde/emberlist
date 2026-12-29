@@ -86,7 +86,8 @@ import {
   resolveBannerAutoDismissMs,
   shouldDismissBannerOnNavigation,
 } from "./lib/banner";
-import { WorkspaceSync, type SyncNotice } from "./lib/workspaceSync";
+import { WorkspaceSync, type LocalChange, type SyncNotice } from "./lib/workspaceSync";
+import { CacheBackups } from "./components/CacheBackups";
 import {
   appendActivityEntry,
   buildTaskTimeline,
@@ -241,14 +242,6 @@ type Banner = {
   autoDismissMs?: number;
 };
 type CloudStatusTone = "ready" | "idle" | "warning" | "muted";
-type McpGrant = {
-  id: string;
-  clientName: string;
-  createdAt: number;
-  lastUsedAt: number | null;
-  expiresAt: number;
-  timeZone: string;
-};
 type FocusedTaskActionMode = "reschedule" | "move" | "priority" | "delete";
 type QuickAddSubmitMode = "close" | "continue";
 let activeDraggedTaskId: string | null = null;
@@ -256,7 +249,6 @@ let activeDraggedTaskId: string | null = null;
 function isPublicMarketingPath(pathname: string) {
   return (
     pathname === "/" ||
-    pathname === "/plugin" ||
     pathname === "/privacy" ||
     pathname === "/terms"
   );
@@ -266,13 +258,13 @@ function App() {
   const [sync] = useState(() => new WorkspaceSync());
   const {
     snapshot, bootState, bootError, isSyncing, isOnline, lastCloudSyncAt,
-    session: cloudSession, lastSyncError, invalidFile,
+    session: cloudSession, lastSyncError, signInError, accessDenied,
   } = useSyncExternalStore(sync.subscribe, sync.getSnapshot);
   const payload = snapshot?.payload ?? null;
   const workspaceBinding = snapshot?.metadata.binding ?? null;
   const accountMismatch = workspaceBinding && cloudSession &&
     workspaceBinding.accountId !== cloudSession.accountId ? cloudSession : null;
-  const hasPendingLocalChanges = snapshot?.metadata.mutationGeneration !== snapshot?.metadata.uploadedGeneration;
+  const hasPendingLocalChanges = snapshot?.metadata.pending ?? false;
   const [isResettingCache, setIsResettingCache] = useState(false);
   const [banner, setBanner] = useState<Banner | null>(null);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
@@ -313,7 +305,7 @@ function App() {
     new Map<
       string,
       {
-        previousPayload: SyncPayload;
+        change: LocalChange;
         undoMessage: string;
         taskIds: string[];
         title: string;
@@ -424,11 +416,16 @@ function App() {
         showBanner("success", notice.message);
         break;
       case "error":
-        showBanner("error", notice.message, notice.invalidFile ? {
-          actionLabel: "Replace cloud copy",
+        showBanner("error", notice.message);
+        break;
+      case "backup":
+        showBanner("info", "This browser held different data than your hosted workspace. A private backup was kept.", {
+          actionLabel: "View backup",
           persistOnNavigation: true,
-          onAction: () => handleReplaceCorruptCloudWorkspace(notice.invalidFile),
-        } : undefined);
+          onAction: () => {
+            window.location.hash = "#/settings";
+          },
+        });
         break;
       case "analytics":
         trackProductEvent("sync_action", {
@@ -509,7 +506,7 @@ function App() {
     const undoRecord = undoActivityMapRef.current.get(activityId);
     if (!undoRecord) return;
     undoActivityMapRef.current.delete(activityId);
-    await sync.save(undoRecord.previousPayload);
+    await sync.undo(undoRecord.change);
     recordActivity(
       undoRecord.taskIds,
       "Undid recent change",
@@ -521,7 +518,7 @@ function App() {
 
   function showUndoBanner(
     message: string,
-    previousPayload: SyncPayload,
+    change: LocalChange,
     undoMessage: string = "Change undone.",
     activityId?: string,
     extraOptions?: Pick<Banner, "secondaryActionLabel" | "onSecondaryAction">,
@@ -535,7 +532,7 @@ function App() {
           await handleUndoActivity(activityId);
           return;
         }
-        await sync.save(previousPayload);
+        await sync.undo(change);
         showBanner("info", undoMessage);
       },
       secondaryActionLabel: extraOptions?.secondaryActionLabel,
@@ -558,7 +555,8 @@ function App() {
     const current = sync.payload;
     if (!current) return null;
     const nextPayload = updater(current);
-    await sync.save(nextPayload);
+    const change = await sync.save(nextPayload, current);
+    if (!change) return null;
     let activityId: string | undefined;
     if (options.activity) {
       activityId = recordActivity(
@@ -567,13 +565,13 @@ function App() {
         options.activity.detail,
       );
       undoActivityMapRef.current.set(activityId, {
-        previousPayload: current,
+        change,
         undoMessage: options.undoMessage ?? "Change undone.",
         taskIds: options.activity.taskIds,
         title: options.activity.title,
       });
     }
-    showUndoBanner(options.message, current, options.undoMessage, activityId);
+    showUndoBanner(options.message, change, options.undoMessage, activityId);
     return nextPayload;
   }
 
@@ -615,13 +613,6 @@ function App() {
     if (window.confirm(
       "Discard this browser's cached workspace and load the currently signed-in Google account? Unsynced changes in this browser will be permanently lost.",
     )) void sync.request("discard");
-  }
-
-  async function handleReplaceCorruptCloudWorkspace(expected = invalidFile) {
-    if (!expected || expected !== sync.getSnapshot().invalidFile) return;
-    if (window.confirm(
-      "Replace the unreadable Google Drive workspace with this browser's cached workspace? This cannot recover data that exists only in the unreadable cloud file.",
-    )) await sync.request("replace");
   }
 
   async function handleCreateProject(name: string): Promise<string | null> {
@@ -1006,13 +997,14 @@ function App() {
     const nextPayload = createTask(current, draft);
     const createdTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await sync.save(nextPayload);
+    const change = await sync.save(nextPayload, current);
+    if (!change) return null;
     const activityId = createdTask
       ? recordActivity([createdTask.id], "Created task", createdTask.title)
       : undefined;
     if (createdTask) {
       undoActivityMapRef.current.set(activityId!, {
-        previousPayload: current,
+        change,
         undoMessage: `Removed "${draft.title.trim()}".`,
         taskIds: [createdTask.id],
         title: "Created task",
@@ -1039,7 +1031,7 @@ function App() {
           (isFirstRunTask
             ? "Your first task is saved."
             : `Task "${draft.title.trim()}" created.`),
-        current,
+        change,
         `Removed "${draft.title.trim()}".`,
         activityId,
         secondaryBannerAction,
@@ -1076,13 +1068,14 @@ function App() {
     );
     const createdTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await sync.save(nextPayload);
+    const change = await sync.save(nextPayload, current);
+    if (!change) return null;
     const activityId = createdTask
       ? recordActivity([createdTask.id], "Created task", createdTask.title)
       : undefined;
     if (createdTask) {
       undoActivityMapRef.current.set(activityId!, {
-        previousPayload: current,
+        change,
         undoMessage: `Removed "${createdTask.title}".`,
         taskIds: [createdTask.id],
         title: "Created task",
@@ -1098,7 +1091,7 @@ function App() {
           (isFirstRunTask
             ? "Your first task is saved."
             : `Task "${createdTask.title}" created.`),
-        current,
+        change,
         `Removed "${createdTask.title}".`,
         activityId,
         secondaryBannerAction,
@@ -1146,7 +1139,8 @@ function App() {
     const nextPayload = duplicateTask(current, taskId);
     const duplicatedTask =
       nextPayload.tasks.find((task) => !existingIds.has(task.id)) ?? null;
-    await sync.save(nextPayload);
+    const change = await sync.save(nextPayload, current);
+    if (!change) return null;
     const activityId = duplicatedTask
       ? recordActivity(
           [duplicatedTask.id],
@@ -1156,14 +1150,14 @@ function App() {
       : undefined;
     if (duplicatedTask) {
       undoActivityMapRef.current.set(activityId!, {
-        previousPayload: current,
+        change,
         undoMessage: `Removed "${duplicatedTask.title}".`,
         taskIds: [duplicatedTask.id],
         title: "Duplicated task",
       });
       showUndoBanner(
         `Duplicated "${sourceTask.title}".`,
-        current,
+        change,
         `Removed "${duplicatedTask.title}".`,
         activityId,
       );
@@ -1218,20 +1212,19 @@ function App() {
   const publicEntry = isPublicMarketingPath(hashPath);
   if (!publicEntry && (accountMismatch || !workspaceBinding)) {
     return (
-      <DriveAccountGate
+      <CloudAccountGate
         isOnline={isOnline}
         isWorking={isSyncing}
-        error={lastSyncError}
+        error={lastSyncError ?? signInError}
+        accessDenied={accessDenied}
         mismatch={accountMismatch}
         cachedEmail={workspaceBinding?.email ?? null}
-        canReplaceCorrupt={Boolean(invalidFile)}
         onConnect={() => void (
           accountMismatch
             ? sync.request("reconnect")
             : handleConnectCloudSync()
         )}
         onDiscardAndSwitch={() => void handleDiscardCacheForAccount()}
-        onReplaceCorrupt={() => void handleReplaceCorruptCloudWorkspace()}
       />
     );
   }
@@ -1310,7 +1303,7 @@ function App() {
         onToggleUse24HourTime={() => setUse24HourTime((value) => !value)}
         cloudConfigured={true}
         cloudSession={cloudSession}
-        lastSyncError={lastSyncError}
+        lastSyncError={lastSyncError ?? signInError}
         hasPendingLocalChanges={hasPendingLocalChanges}
         isOnline={isOnline}
         isSyncing={isSyncing}
@@ -1414,7 +1407,6 @@ function AppFrame({
 
       {!isPublicRoute && isCloudConnectDialogOpen ? (
         <CloudConnectDialog
-          lastSyncError={workspaceShellProps.lastSyncError}
           onClose={onCloseCloudConnectDialog}
           onConnect={onConnectCloudDialog}
         />
@@ -2115,7 +2107,7 @@ function WorkspaceShell({
             <p className="mt-2 text-xs leading-5 text-[#6f655d] [overflow-wrap:anywhere]">
               {!isOnline || hasPendingLocalChanges || lastSyncError
                 ? lastSyncError && isOnline ? lastSyncError : cloudStatus.detail
-                : cloudSession?.email ?? "Connect Google Drive to sync across devices."}
+                : cloudSession?.email ?? "Sign in to sync across devices."}
             </p>
             <button
               onClick={onCloudSync}
@@ -2128,7 +2120,7 @@ function WorkspaceShell({
                 <SyncIcon size={16} />
               )}
               <span>
-                {cloudSession || isSyncing || !isOnline ? syncLabel : "Connect Google Drive"}
+                {cloudSession || isSyncing || !isOnline ? syncLabel : "Sign in with Google"}
               </span>
             </button>
             {cloudSession ? (
@@ -2458,6 +2450,7 @@ function WorkspaceShell({
                   path="/settings"
                   element={
                     <SettingsPage
+                      onCloudSync={onCloudSync}
                       cloudConfigured={cloudConfigured}
                       cloudSession={cloudSession}
                       lastSyncError={lastSyncError}
@@ -4570,6 +4563,7 @@ function SettingsDisclosure({
 }
 
 function SettingsPage({
+  onCloudSync,
   cloudConfigured,
   cloudSession,
   lastSyncError,
@@ -4589,6 +4583,7 @@ function SettingsPage({
   analyticsEnabled,
   onToggleAnalyticsEnabled,
 }: {
+  onCloudSync: () => void;
   cloudConfigured: boolean;
   cloudSession: CloudSession | null;
   lastSyncError: string | null;
@@ -4628,131 +4623,6 @@ function SettingsPage({
     location.pathname,
     cloudSession,
   );
-  const [mcpGrants, setMcpGrants] = useState<McpGrant[]>([]);
-  const [mcpGrantError, setMcpGrantError] = useState<string | null>(null);
-  const [isLoadingMcpGrants, setIsLoadingMcpGrants] = useState(false);
-  const [revokingMcpGrantId, setRevokingMcpGrantId] = useState<string | null>(
-    null,
-  );
-  const [updatingMcpGrantId, setUpdatingMcpGrantId] = useState<string | null>(
-    null,
-  );
-
-  useEffect(() => {
-    if (!cloudSession) {
-      setMcpGrants([]);
-      setMcpGrantError(null);
-      return;
-    }
-
-    const controller = new AbortController();
-    setIsLoadingMcpGrants(true);
-    setMcpGrantError(null);
-    void fetch("/api/mcp/grants", {
-      credentials: "same-origin",
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          const body = (await response.json().catch(() => null)) as {
-            message?: string;
-          } | null;
-          throw new Error(body?.message ?? "Codex connections are unavailable.");
-        }
-        return response.json() as Promise<{ grants: McpGrant[] }>;
-      })
-      .then((body) => setMcpGrants(Array.isArray(body.grants) ? body.grants : []))
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        setMcpGrantError(
-          error instanceof Error
-            ? error.message
-            : "Codex connections are unavailable.",
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setIsLoadingMcpGrants(false);
-      });
-
-    return () => controller.abort();
-  }, [cloudSession]);
-
-  async function revokeMcpGrant(grant: McpGrant) {
-    if (
-      !window.confirm(
-        `Disconnect ${grant.clientName}? Its Emberlist access will stop immediately.`,
-      )
-    ) {
-      return;
-    }
-
-    setRevokingMcpGrantId(grant.id);
-    setMcpGrantError(null);
-    try {
-      const response = await fetch("/api/mcp/grants", {
-        method: "DELETE",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ grantId: grant.id }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as {
-          message?: string;
-        } | null;
-        throw new Error(body?.message ?? "The Codex connection could not be revoked.");
-      }
-      setMcpGrants((current) => current.filter((item) => item.id !== grant.id));
-    } catch (error) {
-      setMcpGrantError(
-        error instanceof Error
-          ? error.message
-          : "The Codex connection could not be revoked.",
-      );
-    } finally {
-      setRevokingMcpGrantId(null);
-    }
-  }
-
-  async function updateMcpGrantTimeZone(
-    event: FormEvent<HTMLFormElement>,
-    grant: McpGrant,
-  ) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const timeZone = String(form.get("timeZone") ?? "").trim();
-    if (!timeZone || timeZone === grant.timeZone) return;
-
-    setUpdatingMcpGrantId(grant.id);
-    setMcpGrantError(null);
-    try {
-      const response = await fetch("/api/mcp/grants", {
-        method: "PATCH",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ grantId: grant.id, timeZone }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as {
-          message?: string;
-        } | null;
-        throw new Error(body?.message ?? "The time zone could not be updated.");
-      }
-      setMcpGrants((current) =>
-        current.map((item) =>
-          item.id === grant.id ? { ...item, timeZone } : item,
-        ),
-      );
-    } catch (error) {
-      setMcpGrantError(
-        error instanceof Error
-          ? error.message
-          : "The time zone could not be updated.",
-      );
-    } finally {
-      setUpdatingMcpGrantId(null);
-    }
-  }
-
   return (
     <div className="space-y-6">
       <TaskGroupGrid>
@@ -4781,6 +4651,7 @@ function SettingsPage({
                 Last error: {lastSyncError}
               </p>
             ) : null}
+            <CacheBackups onImported={onCloudSync} />
             <div className="flex flex-wrap gap-3 pt-2">
               {cloudSession ? (
                 <button
@@ -4793,100 +4664,6 @@ function SettingsPage({
               ) : null}
             </div>
           </div>
-        </SettingsDisclosure>
-
-        <SettingsDisclosure
-          title="Codex connections"
-          description={
-            mcpGrants.length
-              ? `${mcpGrants.length} connected client${mcpGrants.length === 1 ? "" : "s"}`
-              : "Manage tools authorized to use your workspace."
-          }
-        >
-          {!cloudSession ? (
-            <p className="rounded-[18px] border border-[#E7DDD4] bg-[var(--app-surface-soft)] px-4 py-4 text-sm leading-6 text-[#6D5C50]">
-              Connect Google Drive to view authorized Codex clients.
-            </p>
-          ) : isLoadingMcpGrants ? (
-            <p className="text-sm text-[#6D5C50]" aria-live="polite">
-              Loading Codex connections…
-            </p>
-          ) : mcpGrants.length ? (
-            <div className="space-y-3">
-              {mcpGrants.map((grant) => (
-                <div
-                  key={grant.id}
-                  className="rounded-[20px] border border-[#E7DDD4] bg-[var(--app-surface-soft)] px-4 py-4"
-                >
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-[#1E2D2F]">
-                        {grant.clientName}
-                      </p>
-                      <p className="mt-1 text-xs leading-5 text-[#6D5C50]">
-                        Authorized {formatDateTime(grant.createdAt)}
-                      </p>
-                      <p className="text-xs leading-5 text-[#6D5C50]">
-                        {grant.lastUsedAt
-                          ? `Last used ${formatDateTime(grant.lastUsedAt)}`
-                          : "Not used yet"}{" "}
-                        · Expires {formatDateTimeWithYear(grant.expiresAt)}
-                      </p>
-                      <form
-                        className="mt-3 flex max-w-lg flex-col gap-2 sm:flex-row"
-                        onSubmit={(event) =>
-                          void updateMcpGrantTimeZone(event, grant)
-                        }
-                      >
-                        <label className="flex-1 text-xs font-semibold text-[#6D5C50]">
-                          Time zone
-                          <input
-                            type="text"
-                            name="timeZone"
-                            defaultValue={grant.timeZone}
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="mt-1 min-h-11 w-full rounded-2xl border border-[#D9CABC] bg-[var(--app-surface)] px-3 py-2 text-sm font-normal text-[#1E2D2F] outline-none focus:border-[#FE8C2F]"
-                            aria-describedby={`mcp-time-zone-hint-${grant.id}`}
-                          />
-                        </label>
-                        <button
-                          type="submit"
-                          disabled={updatingMcpGrantId === grant.id}
-                          className="min-h-11 self-end rounded-full border border-[#D9CABC] bg-[var(--app-surface)] px-4 py-2.5 text-sm font-semibold text-[#1E2D2F] transition hover:bg-[var(--app-surface-muted)] disabled:opacity-55"
-                        >
-                          {updatingMcpGrantId === grant.id ? "Saving…" : "Save"}
-                        </button>
-                        <span id={`mcp-time-zone-hint-${grant.id}`} className="sr-only">
-                          Enter an IANA time zone such as America/Phoenix.
-                        </span>
-                      </form>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void revokeMcpGrant(grant)}
-                      disabled={revokingMcpGrantId === grant.id}
-                      className="min-h-11 shrink-0 rounded-full border border-[#F3B7A4] bg-[#FFF5F1] px-4 py-2.5 text-sm font-semibold text-[#B64B28] transition hover:bg-[#FDE9E1] disabled:opacity-55"
-                    >
-                      {revokingMcpGrantId === grant.id ? "Disconnecting…" : "Disconnect"}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : !mcpGrantError ? (
-            <p className="rounded-[18px] border border-dashed border-[#D9CABC] bg-[var(--app-surface-soft)] px-4 py-4 text-sm text-[#6D5C50]">
-              No Codex clients are connected.
-            </p>
-          ) : null}
-          {mcpGrantError ? (
-            <p
-              className="rounded-[18px] bg-[#FFF1EB] px-4 py-3 text-sm leading-6 text-[#A24628]"
-              role="status"
-            >
-              {mcpGrantError}
-            </p>
-          ) : null}
         </SettingsDisclosure>
 
         <SettingsDisclosure
@@ -8418,47 +8195,24 @@ function KeyboardShortcutsDialog({ onClose }: { onClose: () => void }) {
 }
 
 function CloudConnectDialog({
-  lastSyncError,
   onClose,
   onConnect,
 }: {
-  lastSyncError: string | null;
   onClose: () => void;
   onConnect: () => void;
 }) {
-  const needsDrivePermissionRetry = Boolean(
-    lastSyncError?.includes("Drive access was not granted"),
-  );
-
   return (
     <ChoiceDialog
-      title="Connect Google Drive"
-      description="Emberlist will switch to Google sign-in in this tab and then return you here after access is granted."
+      title="Sign in to sync"
+      description="Emberlist will switch to Google sign-in in this tab and then return you here."
       onClose={onClose}
       dialogClassName="max-w-2xl"
     >
       <div className="space-y-4">
-        {needsDrivePermissionRetry ? (
-          <div className="rounded-[22px] border border-[#F1C7B5] bg-[#FFF1EB] px-5 py-4 text-sm leading-6 text-[#A24628]">
-            The last attempt finished sign-in, but Google Drive access was not
-            granted. On the final Google screen, check the box for Drive
-            configuration data before continuing.
-          </div>
-        ) : null}
-        <div className="rounded-[22px] border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-5 py-4">
-          <p className="text-sm font-semibold text-[#1E2D2F]">What to expect</p>
-          <ol className="mt-3 space-y-2 text-sm leading-6 text-[#6D5C50]">
-            <li>1. Google will ask you to pick an account.</li>
-            <li>
-              2. Google will show a permissions review before returning you to
-              Emberlist.
-            </li>
-            <li>
-              3. On the last Google screen, check the Drive permission box
-              before you press Continue.
-            </li>
-          </ol>
-        </div>
+        <p className="rounded-[22px] border border-[#E1D5CA] bg-[var(--app-surface-soft)] px-5 py-4 text-sm leading-6 text-[#6D5C50]">
+          Google confirms who you are using your name and email address. Your
+          tasks are stored in Emberlist&apos;s hosted database.
+        </p>
         <div className="flex flex-wrap gap-3">
           <button
             type="button"
@@ -8915,32 +8669,30 @@ function EmptyState({
   );
 }
 
-function DriveAccountGate({
+function CloudAccountGate({
   isOnline,
   isWorking,
   error,
+  accessDenied,
   mismatch,
   cachedEmail,
-  canReplaceCorrupt,
   onConnect,
   onDiscardAndSwitch,
-  onReplaceCorrupt,
 }: {
   isOnline: boolean;
   isWorking: boolean;
   error: string | null;
+  accessDenied: boolean;
   mismatch: CloudSession | null;
   cachedEmail: string | null;
-  canReplaceCorrupt: boolean;
   onConnect: () => void;
   onDiscardAndSwitch: () => void;
-  onReplaceCorrupt: () => void;
 }) {
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#FAF6F2] px-5 py-10">
       <section className="w-full max-w-lg rounded-[30px] border border-[#E7D4C6] bg-white p-7 shadow-[0_24px_70px_rgba(84,55,39,0.16)] sm:p-9">
         <p className="text-xs font-semibold uppercase tracking-[0.28em] text-[#B75B38]">
-          Google Drive workspace
+          Hosted workspace
         </p>
         <h1 className="mt-3 text-3xl font-bold tracking-tight text-[#1E2D2F]">
           {mismatch ? "Choose the correct Google account" : "Connect to continue"}
@@ -8948,11 +8700,11 @@ function DriveAccountGate({
         <p className="mt-4 text-sm leading-6 text-[#6D5C50]">
           {mismatch
             ? `This browser cache belongs to ${cachedEmail ?? "another Google account"}, but Google returned ${mismatch.email ?? "a different account"}. Emberlist will never merge their workspaces.`
-            : "Emberlist keeps its synchronized workspace in your private Google Drive app data. Google access is required; your regular Drive files are never visible to Emberlist."}
+            : "Sign in with the Google account that owns this workspace. Your tasks are stored in Emberlist's hosted database and cached in this browser."}
         </p>
         {!isOnline ? (
           <p className="mt-4 rounded-[18px] bg-[#FFF1EB] px-4 py-3 text-sm text-[#A24628]">
-            Connect to the internet to authorize Google Drive.
+            Connect to the internet to sign in.
           </p>
         ) : null}
         {error ? (
@@ -8967,7 +8719,7 @@ function DriveAccountGate({
             disabled={!isOnline || isWorking}
             className="min-h-11 rounded-full bg-[#dc4c3e] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-55"
           >
-            {isWorking ? "Connecting..." : mismatch ? "Use cached account" : "Continue with Google"}
+            {isWorking ? "Connecting..." : mismatch ? "Use cached account" : accessDenied ? "Use another account" : "Continue with Google"}
           </button>
           {mismatch ? (
             <button
@@ -8977,16 +8729,6 @@ function DriveAccountGate({
               className="min-h-11 rounded-full border border-[#F3B7A4] px-5 py-2.5 text-sm font-semibold text-[#A24628] disabled:opacity-55"
             >
               Discard cache and switch
-            </button>
-          ) : null}
-          {canReplaceCorrupt ? (
-            <button
-              type="button"
-              onClick={onReplaceCorrupt}
-              disabled={!isOnline || isWorking}
-              className="min-h-11 rounded-full border border-[#F3B7A4] px-5 py-2.5 text-sm font-semibold text-[#A24628] disabled:opacity-55"
-            >
-              Replace unreadable cloud copy
             </button>
           ) : null}
         </div>
@@ -9160,7 +8902,7 @@ function getCloudStatus({
     return {
       label: "Unavailable",
       detail:
-        "Google Drive sync is temporarily unavailable.",
+        "Cloud sync is temporarily unavailable.",
       tone: "warning",
     };
   }
@@ -9169,7 +8911,7 @@ function getCloudStatus({
     return {
       label: "Syncing",
       detail:
-        "Emberlist is merging your local workspace with the latest Google Drive appData snapshot right now.",
+        "Emberlist is syncing this browser with your hosted workspace.",
       tone: "idle",
     };
   }
@@ -9179,7 +8921,7 @@ function getCloudStatus({
       label: "Offline",
       detail: hasPendingLocalChanges
         ? "Changes are saved here and will sync when you reconnect."
-        : "Showing your saved workspace. Drive will reconnect automatically.",
+        : "Showing your saved workspace. Sync resumes when you reconnect.",
       tone: "warning",
     };
   }
@@ -9197,7 +8939,7 @@ function getCloudStatus({
     return {
       label: "Pending",
       detail:
-        "Local changes are saved in this browser and queued for upload to Google Drive.",
+        "Local changes are saved in this browser and queued for upload.",
       tone: "idle",
     };
   }
@@ -9622,7 +9364,6 @@ function getWorkspaceIdentity(cloudSession: CloudSession | null): {
 
 function getRouteTitle(pathname: string, payload: SyncPayload): string {
   if (pathname === "/") return "Emberlist";
-  if (pathname === "/plugin") return "Codex Plugin";
   if (pathname === "/privacy") return "Privacy Policy";
   if (pathname === "/terms") return "Terms of Service";
   if (pathname.startsWith("/search/no-due")) return "Tasks without due dates";
@@ -9649,16 +9390,13 @@ function getRouteTitle(pathname: string, payload: SyncPayload): string {
 
 function getRouteDescription(pathname: string): string {
   if (pathname === "/") {
-    return "Emberlist is a Google Drive-backed task manager with natural-language quick add, recurring tasks, reminders, and subtasks.";
-  }
-  if (pathname === "/plugin") {
-    return "Install the Emberlist Codex plugin from its GitHub marketplace and manage your workspace with authenticated tools.";
+    return "Emberlist is a cloud-synced task manager with natural-language quick add, recurring tasks, reminders, and subtasks.";
   }
   if (pathname === "/privacy") {
-    return "Read how Emberlist uses Google Drive appData and account-bound device caches.";
+    return "Read how Emberlist stores your hosted workspace and account-bound device caches.";
   }
   if (pathname === "/terms") {
-    return "Terms of service for using Emberlist with its required Google Drive workspace.";
+    return "Terms of service for using Emberlist and its hosted workspace.";
   }
   if (pathname.startsWith("/today")) {
     return "Open Emberlist Today to review overdue work, due tasks, recurring tasks, and completed items.";
@@ -9666,7 +9404,7 @@ function getRouteDescription(pathname: string): string {
   if (pathname.startsWith("/upcoming")) {
     return "Review upcoming Emberlist tasks, future dates, recurring work, and deadlines.";
   }
-  return "Open Emberlist to manage projects, tasks, subtasks, reminders, recurrence, and Google Drive synchronization.";
+  return "Open Emberlist to manage projects, tasks, subtasks, reminders, recurrence, and cloud sync.";
 }
 
 function updateRouteMetadata(pathname: string, title: string) {
@@ -9675,7 +9413,6 @@ function updateRouteMetadata(pathname: string, title: string) {
   const description = getRouteDescription(pathname);
   const canonicalPath =
     pathname === "/" ||
-    pathname === "/plugin" ||
     pathname === "/privacy" ||
     pathname === "/terms"
       ? pathname
@@ -9684,7 +9421,7 @@ function updateRouteMetadata(pathname: string, title: string) {
 
   document.title =
     pathname === "/"
-      ? "Emberlist · Google Drive task management"
+      ? "Emberlist · Cloud-synced task management"
       : `${title} · Emberlist`;
 
   let descriptionTag = document.querySelector<HTMLMetaElement>(
@@ -9727,9 +9464,6 @@ function formatDateTime(timestamp: number): string {
   return formatDateTimeValue(timestamp);
 }
 
-function formatDateTimeWithYear(timestamp: number): string {
-  return `${format(timestamp, "MMM d, yyyy")} · ${formatClock(timestamp)}`;
-}
 
 function toInputValue(timestamp: number | null, allDay: boolean): string {
   if (!timestamp) return "";

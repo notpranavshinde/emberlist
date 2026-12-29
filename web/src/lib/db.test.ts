@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { EmberlistDB, WorkspaceBindingChangedError, type AccountBinding } from './db';
-import { createTestPayload, createTestReminder, createTestTask, TEST_NOW } from './testSyncBuilders';
+import type { SyncPayload } from '../types/sync';
+import { EmberlistDB, WorkspaceBindingChangedError, type AccountBinding, type WorkspaceDelta } from './db';
+import { createFakeIdb } from './testIdb';
+import { createTestPayload, createTestReminder, createTestTask } from './testSyncBuilders';
 
 const { openDB } = vi.hoisted(() => ({ openDB: vi.fn() }));
 vi.mock('idb', () => ({ openDB }));
@@ -13,205 +15,157 @@ const binding: AccountBinding = {
     initialSyncCompleted: true,
 };
 
-function createDatabaseFixture() {
-    const stores = new Map<string, Map<string, unknown>>();
-    const writes: string[] = [];
-    const transaction = vi.fn((names: readonly string[], mode: string) => ({
-        done: Promise.resolve(),
-        objectStore(name: string) {
-            if (!names.includes(name)) throw new Error(`${name} is outside the transaction`);
-            if (!stores.has(name)) stores.set(name, new Map());
-            const store = stores.get(name)!;
-            return {
-                get: async (key: string) => structuredClone(store.get(key)),
-                getAll: async () => structuredClone([...store.values()]),
-                put: async (value: unknown, key = (value as { id: string }).id) => {
-                    if (mode !== 'readwrite') throw new Error('Write in a read-only transaction');
-                    writes.push(`${name}:${key}`);
-                    store.set(key, structuredClone(value));
-                    return key;
-                },
-                delete: async (key: string) => {
-                    writes.push(`${name}:delete:${key}`);
-                    store.delete(key);
-                },
-                clear: async () => {
-                    if (mode !== 'readwrite') throw new Error('Clear in a read-only transaction');
-                    writes.push(`${name}:clear`);
-                    store.clear();
-                },
-            };
-        },
-    }));
-    openDB.mockResolvedValue({ transaction });
-    return { db: new EmberlistDB(), transaction, writes };
+function fullWorkspace(payload: SyncPayload = createTestPayload(), revision = 0): WorkspaceDelta {
+    return { revision, reset: true, payload, removed: {} };
+}
+
+function createDatabase() {
+    const fake = createFakeIdb();
+    openDB.mockResolvedValue(fake.database);
+    return { db: new EmberlistDB(), ...fake };
+}
+
+async function bound(payload = createTestPayload(), revision = 1) {
+    const fixture = createDatabase();
+    await fixture.db.applyRemote(null, fullWorkspace(payload, revision), { bind: binding });
+    return fixture;
+}
+
+async function read(db: EmberlistDB) {
+    return (await db.readSnapshot()).payload;
 }
 
 beforeEach(() => {
     openDB.mockReset();
 });
 
-describe('workspace snapshots', () => {
-    it('reads payload and sync metadata in one transaction', async () => {
-        const { db, transaction } = createDatabaseFixture();
-        const payload = createTestPayload({ tasks: [createTestTask()] });
+describe('local commits', () => {
+    it('keeps another tab\'s change when a stale view saves a different field', async () => {
+        const task = createTestTask({ title: 'Original' });
+        const { db } = await bound(createTestPayload({ tasks: [task] }));
+        const stale = await read(db);
+        await db.commit({ ...stale, tasks: [{ ...task, title: 'Other tab', updatedAt: 20 }] }, stale, binding);
 
-        await db.commitSnapshot(payload, { dirty: true, expectedBinding: null });
-        transaction.mockClear();
+        const result = await db.commit(
+            { ...stale, tasks: [{ ...task, priority: 'P1', updatedAt: 10 }] }, stale, binding);
 
-        await expect(db.readSnapshot()).resolves.toMatchObject({
-            payload: { tasks: [expect.objectContaining({ id: payload.tasks[0].id })] },
-            metadata: { binding: null, mutationGeneration: 1, uploadedGeneration: 0 },
-        });
-        expect(transaction).toHaveBeenCalledExactlyOnceWith(
-            ['projects', 'sections', 'tasks', 'reminders', 'locations', 'metadata'],
-            'readonly',
-        );
-    });
-
-    it('preserves a newer local edit while committing an older upload', async () => {
-        const { db, transaction } = createDatabaseFixture();
-        const original = createTestTask({ title: 'Original', updatedAt: 10 });
-        const first = await db.commitSnapshot(createTestPayload({ tasks: [original] }), {
-            dirty: true,
-            expectedBinding: null,
-        });
-        await db.commitSnapshot(createTestPayload({ tasks: [{ ...original, title: 'New edit', updatedAt: 20 }] }), {
-            dirty: true,
-            expectedBinding: null,
-        });
-        transaction.mockClear();
-
-        await expect(db.commitSnapshot(first.payload, {
-            dirty: false,
-            expectedBinding: null,
-            bind: binding,
-            uploadedGeneration: first.metadata.mutationGeneration,
-        })).resolves.toMatchObject({
-            payload: { tasks: [expect.objectContaining({ title: 'New edit' })] },
-            metadata: { binding, mutationGeneration: 2, uploadedGeneration: 0 },
-        });
-        expect(transaction).toHaveBeenCalledTimes(1);
-        expect(transaction.mock.calls[0][1]).toBe('readwrite');
-    });
-
-    it('updates just the edited task and deletes only its obsolete reminders', async () => {
-        const { db, writes } = createDatabaseFixture();
-        const task = createTestTask();
-        const first = await db.commitSnapshot(createTestPayload({
-            tasks: [task, createTestTask({ id: 'other' })],
-            reminders: [createTestReminder({ taskId: task.id })],
-        }), { dirty: true, expectedBinding: null });
-        writes.length = 0;
-        await db.commitSnapshot({
-            ...first.payload,
-            tasks: [{ ...task, status: 'COMPLETED', updatedAt: 2 }],
-        }, { dirty: true, expectedBinding: null });
-        expect(writes.filter(key => !key.startsWith('metadata:')).sort()).toEqual([
-            'reminders:delete:reminder-1', 'tasks:task-1',
+        expect(result.after.tasks).toEqual([
+            expect.objectContaining({ title: 'Other tab', priority: 'P1', updatedAt: 20 }),
         ]);
-        expect((await db.readSnapshot()).payload.tasks).toHaveLength(2);
+        expect(result.before.tasks[0].title).toBe('Other tab');
     });
 
-    it('acknowledges the current generation without rewriting unchanged entities', async () => {
-        const { db, writes } = createDatabaseFixture();
-        const first = await db.commitSnapshot(createTestPayload({
-            tasks: [createTestTask({ id: 'one' }), createTestTask({ id: 'two' })],
-        }), { dirty: true, expectedBinding: null });
+    it('does not bring back reminders that an edit replaced', async () => {
+        const task = createTestTask();
+        const { db } = await bound(createTestPayload({
+            tasks: [task], reminders: [createTestReminder({ id: 'old', taskId: task.id })],
+        }));
+        const current = await read(db);
+
+        await db.commit(
+            { ...current, reminders: [createTestReminder({ id: 'new', taskId: task.id })] }, current, binding);
+
+        expect((await read(db)).reminders.map(reminder => reminder.id)).toEqual(['new']);
+    });
+
+    it('writes only the edited rows and reports pending changes', async () => {
+        const task = createTestTask();
+        const { db, writes } = await bound(createTestPayload({ tasks: [task, createTestTask({ id: 'other' })] }));
+        const current = await read(db);
         writes.length = 0;
 
-        const uploaded = await db.commitSnapshot({
-            ...first.payload,
-            exportedAt: TEST_NOW + 1,
-            tasks: [...first.payload.tasks].reverse(),
-        }, { dirty: false, expectedBinding: null, uploadedGeneration: first.metadata.mutationGeneration });
+        const { snapshot } = await db.commit(
+            { ...current, tasks: current.tasks.map(row => row.id === task.id ? { ...row, title: 'New' } : row) },
+            current, binding);
 
-        expect(uploaded.metadata).toMatchObject({ mutationGeneration: 1, uploadedGeneration: 1 });
-        expect(writes).toEqual(['metadata:uploadedGeneration']);
+        expect(writes.filter(key => !key.startsWith('metadata:'))).toEqual(['tasks:task-1']);
+        expect(snapshot.metadata).toEqual({ binding, revision: 1, pending: true });
     });
 
-    it('leaves a recurrence repair pending when the uploaded snapshot did not include it', async () => {
-        const { db } = createDatabaseFixture();
-        const completed = createTestTask({
-            status: 'COMPLETED',
-            dueAt: TEST_NOW,
-            completedAt: TEST_NOW,
-            recurringRule: 'FREQ=DAILY',
-        });
-        const payload = createTestPayload({ tasks: [completed] });
-
-        const result = await db.commitSnapshot(payload, {
-            dirty: false,
-            expectedBinding: null,
-            bind: binding,
-            uploadedGeneration: 0,
-        });
-
-        expect(result.payload.tasks).toHaveLength(2);
-        expect(result.metadata).toEqual({ binding, mutationGeneration: 1, uploadedGeneration: 0 });
-    });
-
-    it('keeps content pulled by another sync pending if an upload omitted it', async () => {
-        const { db } = createDatabaseFixture();
-        const older = createTestPayload();
-        const pulled = createTestPayload({ tasks: [createTestTask()] });
-        await db.commitSnapshot(pulled, { dirty: false, expectedBinding: null, bind: binding });
-
-        await expect(db.commitSnapshot(older, {
-            dirty: false,
-            expectedBinding: binding,
-            uploadedGeneration: 0,
-        })).resolves.toMatchObject({
-            metadata: { mutationGeneration: 1, uploadedGeneration: 0 },
-            payload: { tasks: [expect.objectContaining({ id: pulled.tasks[0].id })] },
-        });
-    });
-
-    it('rejects stale commits and clears after the same account is rebound', async () => {
-        const { db, writes } = createDatabaseFixture();
-        const payload = createTestPayload({ tasks: [createTestTask()] });
-        await db.commitSnapshot(payload, { dirty: false, expectedBinding: null, bind: binding });
+    it('rejects commits and clears after the workspace is rebound', async () => {
+        const { db, writes } = await bound(createTestPayload({ tasks: [createTestTask()] }));
+        const stale = await read(db);
         await db.clearSyncedWorkspace(binding);
-        const rebound = { ...binding, boundAt: binding.boundAt + 1 };
-        await db.commitSnapshot(payload, { dirty: false, expectedBinding: null, bind: rebound });
+        const rebound = { ...binding, boundAt: 11 };
+        await db.applyRemote(null, fullWorkspace(stale, 2), { bind: rebound });
         writes.length = 0;
 
-        await expect(db.commitSnapshot(payload, {
-            dirty: false,
-            expectedBinding: binding,
-            uploadedGeneration: 0,
-        })).rejects.toBeInstanceOf(WorkspaceBindingChangedError);
+        await expect(db.commit(stale, stale, binding)).rejects.toBeInstanceOf(WorkspaceBindingChangedError);
         await expect(db.clearSyncedWorkspace(binding)).rejects.toBeInstanceOf(WorkspaceBindingChangedError);
-        await expect(db.clearWorkspace(binding)).rejects.toBeInstanceOf(WorkspaceBindingChangedError);
         expect(writes).toEqual([]);
-        await expect(db.readSnapshot()).resolves.toMatchObject({
-            metadata: { binding: rebound },
-            payload: { tasks: [expect.objectContaining({ id: payload.tasks[0].id })] },
-        });
+    });
+});
+
+describe('confirmed baseline', () => {
+    it('splits a large first upload into mutations the server accepts', async () => {
+        const { db } = createDatabase();
+        const tasks = ['a', 'b', 'c'].map(id => createTestTask({ id }));
+        await db.applyRemote(null, fullWorkspace(), { bind: binding });
+        const empty = await read(db);
+        await db.commit({ ...empty, tasks }, empty, binding);
+
+        const sent: string[] = [];
+        for (let revision = 1; ; revision++) {
+            const { mutation } = await db.prepareMutation(binding, 500);
+            if (!mutation) break;
+            const body = JSON.parse(mutation.body);
+            sent.push(...body.changes.tasks.map((task: { id: string }) => task.id));
+            expect(body.changes.tasks).toHaveLength(1);
+            await db.applyRemote(binding,
+                { revision, reset: false, payload: createTestPayload(), removed: {} },
+                { bind: binding, acknowledged: mutation });
+        }
+
+        expect(sent).toEqual(['a', 'b', 'c']);
+        expect((await db.readSnapshot()).metadata).toMatchObject({ revision: 3, pending: false });
     });
 
-    it('clears a synced cache only after pending local changes are uploaded', async () => {
-        const { db, writes } = createDatabaseFixture();
-        const payload = createTestPayload({ tasks: [createTestTask()] });
-        const pending = await db.commitSnapshot(payload, {
-            dirty: true,
-            expectedBinding: null,
-            bind: binding,
-        });
+    it('does not write anything for an unchanged poll', async () => {
+        const { db, writes } = await bound(createTestPayload({ tasks: [createTestTask()] }), 4);
+        writes.length = 0;
+
+        await db.applyRemote(binding,
+            { revision: 4, reset: false, payload: createTestPayload(), removed: {} }, { bind: binding });
+
+        expect(writes).toEqual([]);
+    });
+
+    it('ignores a response older than the baseline another tab stored', async () => {
+        const { db } = await bound(createTestPayload({ tasks: [createTestTask({ title: 'Newest' })] }), 5);
+
+        await db.applyRemote(binding, {
+            revision: 4, reset: false,
+            payload: createTestPayload({ tasks: [createTestTask({ title: 'Older' })] }), removed: {},
+        }, { bind: binding });
+
+        expect((await read(db)).tasks[0].title).toBe('Newest');
+    });
+
+    it('keeps private backups through sign-out, visible only to their account', async () => {
+        const { db } = createDatabase();
+        const cached = createTestPayload({ tasks: [createTestTask({ title: 'Only here' })] });
+        // An unbound cache is never uploaded, so it is preserved as a backup.
+        await db.commit(cached, createTestPayload(), null);
+
+        const applied = await db.applyRemote(null, fullWorkspace(), { bind: binding });
+        await db.clearSyncedWorkspace(binding);
+
+        expect(applied.backedUp).toBe(true);
+        expect((await read(db)).tasks).toEqual([]);
+        const [backup] = await db.listBackups(binding.accountId);
+        expect(backup.payload.tasks[0].title).toBe('Only here');
+        expect(await db.listBackups('someone-else')).toEqual([]);
+        await db.deleteBackup(backup.key);
+        expect(await db.listBackups(binding.accountId)).toEqual([]);
+    });
+
+    it('clears a cache only once its changes are confirmed', async () => {
+        const { db, writes } = await bound();
+        const empty = await read(db);
+        await db.commit({ ...empty, tasks: [createTestTask()] }, empty, binding);
         writes.length = 0;
 
         await expect(db.clearSyncedWorkspace(binding)).rejects.toThrow('Sync your local changes');
         expect(writes).toEqual([]);
-        await db.commitSnapshot(pending.payload, {
-            dirty: false,
-            expectedBinding: binding,
-            uploadedGeneration: pending.metadata.mutationGeneration,
-        });
-        await db.clearSyncedWorkspace(binding);
-
-        await expect(db.readSnapshot()).resolves.toMatchObject({
-            metadata: { binding: null, mutationGeneration: 0, uploadedGeneration: 0 },
-            payload: { tasks: [] },
-        });
     });
 });

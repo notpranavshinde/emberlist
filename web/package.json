@@ -13,13 +13,11 @@
     "security:storage": "node scripts/check-storage-usage.mjs",
     "security:check": "npm run security:config && npm run security:storage",
     "analytics:report": "node scripts/report-onboarding-analytics.mjs",
-    "db:migrate": "node scripts/migrate-mcp.mjs",
-    "test:mcp:postgres": "node scripts/test-mcp-postgres.mjs"
+    "db:migrate": "node scripts/migrate.mjs",
+    "test:workspace:postgres": "node scripts/test-workspace-postgres.mjs"
   },
   "dependencies": {
     "@date-fns/tz": "^1.5.0",
-    "@modelcontextprotocol/node": "^2.0.0",
-    "@modelcontextprotocol/server": "^2.0.0",
     "@tailwindcss/vite": "^4.2.2",
     "@vercel/analytics": "^2.0.1",
     "date-fns": "^4.1.0",
@@ -28,8 +26,7 @@
     "postgres": "^3.4.9",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "react-router": "8.5.5",
-    "zod": "^4.4.3"
+    "react-router": "8.5.5"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

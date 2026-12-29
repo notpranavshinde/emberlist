@@ -1,55 +1,44 @@
-# Emberlist Web
+# Emberlist web and API
 
-React and TypeScript client for Emberlist. Google access is mandatory for workspace routes. IndexedDB is an account-bound cache, and changes automatically sync with Android through Google Drive `appDataFolder`.
+Use Node.js 24, npm and PostgreSQL. Run these commands in `web/`. The browser bundle is built by Vite. Run the Vercel functions with the same origin as the browser to use authentication and the workspace API. `npm run dev` alone only runs Vite.
 
-Product information and Android setup are in the [root README](../README.md).
+## Configure the server
 
-## Run locally
+Start with [.env.example](.env.example). Keep these variables server-side. Never use a `VITE_` prefix.
 
-```bash
+| Setting | Value |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string with TLS in production. A transaction pooler is fine. |
+| `WORKSPACE_LISTEN_URL` | Optional direct connection to the same database for LISTEN. Omit for polling only. |
+| `EMBERLIST_OWNER_ID` | The owner's Google OpenID Connect subject (`sub`), not an email. An existing signed-in browser session shows it as `session.accountId` at `/api/auth/session` before cutover. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google OAuth web client. Register `/api/auth/google/callback` on the exact app origin. |
+| `GOOGLE_ANDROID_CLIENT_IDS` | Comma-separated Android OAuth client IDs registered to the package and signing certificates you trust. |
+| `EMBERLIST_AUTH_SECRET` | At least 32 random bytes, unique to this environment. Rotation signs out web sessions. |
+| `EMBERLIST_APP_ORIGIN` | Canonical origin, e.g. `https://emberlist.dev`. |
+
+Optional analytics and rate limiting use `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` and `ANALYTICS_ID_SECRET`. The separate `/#/stats` dashboard requires `EMBERLIST_ADMIN_AUTH_SECRET`, `EMBERLIST_ANALYTICS_ADMIN_EMAILS` and its own registered callback at `/api/admin/auth/google/callback`. No workspace access is granted through admin login.
+
+## Install and migrate
+
+Set environment variables in the process running the scripts. Back up the database first. On databases with the old OAuth migration recorded, migration 003 permanently removes the retired integration's eight authorization and audit tables, including stored credentials. It leaves the workspace tables intact.
+
+```sh
 npm ci
-npm run dev
+npm run db:migrate
+npm run build
 ```
 
-Google sign-in, Drive sync, and the remote MCP server require a local runtime that serves the functions in `api/`. The MCP and shared Drive handlers under `server/` are imported by `api/drive/sync-file.js`; they are not separate Vercel functions.
-
-```dotenv
-GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-GOOGLE_CLIENT_SECRET=your-client-secret
-EMBERLIST_AUTH_SECRET=at-least-32-random-bytes
-DATABASE_URL=postgresql://user:password@host/database?sslmode=require
-EMBERLIST_MCP_AUTH_SECRET=a-different-32-byte-random-secret
-EMBERLIST_MCP_ENABLED=false
-CRON_SECRET=another-random-secret
-ANALYTICS_ID_SECRET=a-different-32-byte-random-secret
-EMBERLIST_ADMIN_AUTH_SECRET=another-32-byte-random-secret
-EMBERLIST_ANALYTICS_ADMIN_EMAILS=admin@example.com
-EMBERLIST_APP_ORIGIN=http://localhost:3000
-```
-
-Optional distributed rate limiting:
-
-```dotenv
-UPSTASH_REDIS_REST_URL=...
-UPSTASH_REDIS_REST_TOKEN=...
-```
-
-The private aggregate dashboard is served at `/#/stats` without initializing the task workspace. Its OAuth callback is `/api/admin/auth/google/callback` and must be registered separately from the Drive callback. `npm run analytics:report -- YYYY-MM-DD YYYY-MM-DD` prints the same core operational metrics directly from Redis.
-
-The remote MCP endpoint is `/api/mcp`. `vercel.json` rewrites its public OAuth, grant-management, cleanup, and Streamable HTTP routes into `api/drive/sync-file.js`, which dispatches to `server/mcp/`. Protected-resource and authorization-server metadata support OAuth discovery, and `/api/mcp/oauth/google/callback` must be registered on the existing Google web OAuth client. MCP grant and token metadata is stored in Postgres; task content remains in the user's Drive workspace and is never persisted in Postgres or logs.
-
-Run `npm run db:migrate` after setting `DATABASE_URL`, and keep the staged default `EMBERLIST_MCP_ENABLED=false` until migrations, callback registration, metadata, and disabled health behavior are verified. Production should pin `EMBERLIST_APP_ORIGIN=https://emberlist.dev` and use Upstash for distributed rate limits. Vercel calls `GET /api/internal/mcp-cleanup` daily with `CRON_SECRET`; an authenticated `DELETE` to that route deletes every MCP grant during rollback without revoking the Google authorization shared with web sync.
-
-The public [Codex plugin page](https://emberlist.dev/plugin) documents repository installation. Disclosures are available at [Privacy](https://emberlist.dev/privacy) and [Terms](https://emberlist.dev/terms). Contact `support@emberlist.dev` for security or privacy questions.
+Deploy the browser and API together. See [the workspace protocol](../docs/cloud.md) for the initial transfer and recovery procedure.
 
 ## Verify
 
-```bash
+```sh
 npm audit --audit-level=high
 npm run lint
 npm test
 npm run security:check
 npm run build
+npm run test:workspace:postgres
 ```
 
-`vercel.json` contains the SPA rewrite and HTTP security headers. Security documentation is in [`docs/security/`](docs/security/).
+The last command needs a disposable PostgreSQL database with permission to create schemas. It starts a loopback HTTP server and exercises real transactions and notifications. Never use a production database for tests.

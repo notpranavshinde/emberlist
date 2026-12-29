@@ -1,25 +1,19 @@
 package com.notpr.emberlist.data.sync
 
-import org.junit.Assert.assertTrue
+import com.notpr.emberlist.data.model.TaskEntity
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.descriptors.elementNames
+import kotlinx.serialization.json.JsonNull
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
+@OptIn(ExperimentalSerializationApi::class)
 class SyncPayloadSerializationTest {
     @Test
-    fun driveSyncPayloadSerializationIncludesDefaultFields() {
-        val payload = SyncPayload(
-            exportedAt = 123L,
-            deviceId = "device-1",
-            payloadId = "payload-1"
-        )
+    fun wireRowsIncludeNullAndDefaultFields() {
+        val row = SyncPayload(tasks = listOf(task())).toWorkspace()[TASKS].getValue("t1")
 
-        val encoded = syncPayloadJson.encodeToString(SyncPayload.serializer(), payload)
-
-        assertTrue(encoded.contains("\"schemaVersion\":1"))
-        assertTrue(encoded.contains("\"source\":\"android\""))
-        assertTrue(encoded.contains("\"projects\":[]"))
-        assertTrue(encoded.contains("\"sections\":[]"))
-        assertTrue(encoded.contains("\"tasks\":[]"))
-        assertTrue(encoded.contains("\"reminders\":[]"))
-        assertTrue(encoded.contains("\"locations\":[]"))
+        assertEquals(TaskEntity.serializer().descriptor.elementNames.toSet(), row.keys)
+        assertEquals(JsonNull, row["deletedAt"])
     }
 }

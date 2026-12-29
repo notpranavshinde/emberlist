@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 enum class OnboardingStatus { ACTIVE, COMPLETED, DISMISSED }
-enum class OnboardingCompletionMethod { FIRST_TASK, DRIVE_RESTORE }
+enum class OnboardingCompletionMethod { FIRST_TASK, CLOUD_RESTORE }
 
 data class OnboardingState(
     val version: Int = 2,

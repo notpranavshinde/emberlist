@@ -25,6 +25,18 @@ jobs:
   verify:
     name: Verify web application
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: emberlist_ci
+          POSTGRES_PASSWORD: ci_disposable
+          POSTGRES_DB: workspace_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U emberlist_ci -d workspace_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     defaults:
       run:
         working-directory: web
@@ -51,6 +63,11 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Verify workspace transactions and live updates
+        env:
+          DATABASE_URL: postgresql://emberlist_ci:ci_disposable@localhost:5432/workspace_test
+        run: npm run test:workspace:postgres
 
       - name: Run security checks
         run: npm run security:check
