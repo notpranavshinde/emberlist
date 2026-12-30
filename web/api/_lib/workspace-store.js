@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { getWorkspaceSql } from './workspace-db.js';
+import { completionChanges } from './task-completion.js';
 import { MAX_SYNC_BODY_BYTES, MAX_WORKSPACE_BYTES, SYNC_SCHEMA_VERSION, validateSyncPayload } from './sync-payload.js';
 
 export const WORKSPACE_COLLECTIONS = Object.freeze(['projects', 'sections', 'tasks', 'reminders', 'locations']);
 
-const BODY_KEYS = new Set(['baseRevision', 'mutationId', 'changes', 'removed']);
+const BODY_KEYS = new Set(['baseRevision', 'mutationId', 'changes', 'removed', 'timeZone']);
 const MAX_ID_LENGTH = 256;
 const MAX_COLLECTION_COUNT = 10_000;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
@@ -27,7 +28,7 @@ export async function readWorkspace(accountId, since = null) {
 }
 
 /**
- * Applies {baseRevision, mutationId, changes, removed} atomically and returns the delta since baseRevision.
+ * Applies the submitted rows and their completion effects in one revision.
  */
 export async function writeWorkspace(accountId, body) {
   requireAccountId(accountId);
@@ -61,8 +62,12 @@ export async function writeWorkspace(accountId, body) {
     }
 
     const revision = currentRevision + 1;
+    const transitions = await taskTransitions(tx, accountId, mutation);
     const removedCount = await removeEntities(tx, accountId, revision, mutation.removals);
     const changedCount = await upsertEntities(tx, accountId, revision, mutation.upserts);
+    if (transitions.length) {
+      await applyCompletions(tx, accountId, revision, transitions, mutation.timeZone);
+    }
     if (changedCount > 0) await requireWorkspaceWithinLimits(tx, accountId);
 
     await tx`
@@ -82,6 +87,54 @@ export async function writeWorkspace(accountId, body) {
     committing = true;
     return envelope;
   }), () => committing);
+}
+
+async function taskTransitions(tx, accountId, mutation) {
+  const tasks = mutation.tasks.filter(task => task.deletedAt == null && task.status !== 'ARCHIVED');
+  if (!tasks.length) return [];
+  const rows = await tx`
+    SELECT entity_id, data, completion_effects FROM workspace_entities
+    WHERE account_id = ${accountId} AND collection = 'tasks' AND entity_id = ANY(${tasks.map(t => t.id)}::text[])
+  `;
+  const before = new Map(rows.map(row => [row.entity_id, row]));
+  const transitions = [];
+  for (const task of tasks) {
+    const old = before.get(task.id);
+    if (old?.data.deletedAt != null || old?.data.status === task.status) continue;
+    // A snapshot contains historical completions. Never replay them as actions.
+    if (!old && !mutation.timeZone) continue;
+    if (task.status === 'COMPLETED') {
+      if (!mutation.timeZone || task.completedAt == null) invalid('Completion requires timeZone and completedAt.');
+    } else if (old?.data.status !== 'COMPLETED') {
+      continue;
+    } else if (task.completedAt != null) {
+      invalid('Reopening a task requires completedAt to be null.');
+    }
+    transitions.push({ task, previous: old?.completion_effects });
+  }
+  return transitions;
+}
+
+async function applyCompletions(tx, accountId, revision, transitions, timeZone) {
+  // The workspace is capped at 4 MiB. Read once for a whole batch, without
+  // extracting fields in SQL (schema 1 JSON can contain escaped NULs).
+  const rows = await tx`
+    SELECT collection, revision, data FROM workspace_entities
+    WHERE account_id = ${accountId} AND collection IN ('tasks', 'reminders')
+  `;
+  const { changed, effects, removedReminders } = completionChanges(rows, transitions, revision, timeZone);
+  await removeEntities(tx, accountId, revision, removedReminders.map(id => ({ collection: 'reminders', id })));
+  const derived = Object.entries(changed).flatMap(([collection, entries]) =>
+    entries.map(row => ({ collection, id: row.id, data: canonicalRow(row, collection) })));
+  await upsertEntities(tx, accountId, revision, derived);
+  if (effects.size) {
+    await tx`
+      UPDATE workspace_entities AS entity SET completion_effects = input.effects::json
+      FROM unnest(${[...effects.keys()]}::text[], ${[...effects.values()].map(value => value && JSON.stringify(value))}::text[])
+        AS input(entity_id, effects)
+      WHERE entity.account_id = ${accountId} AND entity.collection = 'tasks' AND entity.entity_id = input.entity_id
+    `;
+  }
 }
 
 async function readEnvelope(tx, accountId, workspace, since) {
@@ -202,7 +255,15 @@ function parseMutation(body) {
   if (!isPlainObject(body)) invalid('Request body must be an object.');
   const unknownKey = Object.keys(body).find((key) => !BODY_KEYS.has(key));
   if (unknownKey !== undefined) invalid('Request body contains an unknown field.');
-  const { baseRevision, mutationId, changes = {}, removed = {} } = body;
+  const { baseRevision, mutationId, changes = {}, removed = {}, timeZone } = body;
+  if (timeZone !== undefined) {
+    if (typeof timeZone !== 'string' || !timeZone || timeZone.length > 100) invalid('Invalid timeZone.');
+    try {
+      new Intl.DateTimeFormat('en', { timeZone });
+    } catch {
+      invalid('Invalid timeZone.');
+    }
+  }
   if (!Number.isSafeInteger(baseRevision) || baseRevision < 0) {
     invalid('baseRevision must be a non-negative integer.');
   }
@@ -236,6 +297,8 @@ function parseMutation(body) {
     baseRevision,
     upserts.map((row) => [row.collection, row.data]),
     removals.map((row) => [row.collection, row.id]),
+    // Preserve receipt hashes for pre-upgrade uploads and snapshot imports.
+    ...(timeZone === undefined ? [] : [timeZone]),
   ]);
   const bytes = upserts.reduce((total, row) => total + Buffer.byteLength(row.data, 'utf8'), 0)
     + removals.reduce((total, row) => total + Buffer.byteLength(row.id, 'utf8'), 0);
@@ -245,6 +308,8 @@ function parseMutation(body) {
   return {
     baseRevision,
     mutationId: mutationId.toLowerCase(),
+    timeZone,
+    tasks: changes.tasks ?? [],
     requestHash: createHash('sha256').update(canonicalRequest).digest('hex'),
     upserts,
     removals,

@@ -4,98 +4,53 @@ import com.notpr.emberlist.data.TaskRepository
 import com.notpr.emberlist.data.model.ActivityType
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
-import java.time.Instant
-import java.util.UUID
 
-suspend fun completeTaskAndSubtasks(
-    repository: TaskRepository,
-    task: TaskEntity,
-    nowProvider: () -> Long = System::currentTimeMillis
-) {
-    completeTaskWithRecurrence(repository, task, nowProvider)
-    val now = nowProvider()
-    val subtasks = repository.getSubtasks(task.id)
-    if (subtasks.isEmpty()) return
-    subtasks.forEach { subtask ->
-        if (subtask.status != TaskStatus.COMPLETED) {
-            repository.upsertTask(
-                subtask.copy(
-                    status = TaskStatus.COMPLETED,
-                    completedAt = now,
-                    updatedAt = now
-                )
-            )
-            logTaskActivity(repository, ActivityType.COMPLETED, subtask)
-        }
+/** Only the selected row changes optimistically. The server owns children, recurrence and reminders. */
+internal data class CompletionEdit(val before: TaskEntity, val after: TaskEntity) {
+    suspend fun undo(repository: TaskRepository): TaskEntity? {
+        val current = repository.getTask(after.id) ?: return null
+        if (current.status != after.status || current.completedAt != after.completedAt) return null
+        val restored = current.copy(
+            status = before.status,
+            completedAt = before.completedAt,
+            recurringRule = if (current.recurringRule == after.recurringRule) before.recurringRule else current.recurringRule,
+            deadlineRecurringRule = if (current.deadlineRecurringRule == after.deadlineRecurringRule) {
+                before.deadlineRecurringRule
+            } else current.deadlineRecurringRule,
+            updatedAt = System.currentTimeMillis()
+        )
+        return saveCompletion(repository, current, restored)?.after
     }
 }
 
-suspend fun completeTaskWithRecurrence(
+internal suspend fun changeCompletion(
     repository: TaskRepository,
     task: TaskEntity,
-    nowProvider: () -> Long = System::currentTimeMillis
-) {
-    val now = nowProvider()
-    repository.upsertTask(
-        task.copy(
-            status = TaskStatus.COMPLETED,
-            completedAt = now,
-            updatedAt = now
-        )
+    endRecurrence: Boolean = false
+): CompletionEdit? {
+    val current = repository.getTask(task.id) ?: return null
+    if (current.status != task.status || current.completedAt != task.completedAt) return null
+    val now = System.currentTimeMillis()
+    val complete = endRecurrence || current.status != TaskStatus.COMPLETED
+    val updated = current.copy(
+        status = if (complete) TaskStatus.COMPLETED else TaskStatus.OPEN,
+        completedAt = if (complete) now else null,
+        recurringRule = if (endRecurrence) null else current.recurringRule,
+        deadlineRecurringRule = if (endRecurrence) null else current.deadlineRecurringRule,
+        updatedAt = now
     )
-    logTaskActivity(repository, ActivityType.COMPLETED, task)
+    return saveCompletion(repository, current, updated)
+}
 
-    val rule = task.recurringRule
-    val dueAt = task.dueAt
-    val deadlineRule = task.deadlineRecurringRule
-    val deadlineAt = task.deadlineAt
-
-    val zone = java.time.ZoneId.systemDefault()
-    val nextDue = if (rule != null && dueAt != null) {
-        val baseAt = if (now > dueAt) {
-            val baseTime = if (task.allDay) java.time.LocalTime.MIDNIGHT else Instant.ofEpochMilli(dueAt).atZone(zone).toLocalTime()
-            val baseDate = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-            java.time.LocalDateTime.of(baseDate, baseTime).atZone(zone).toInstant().toEpochMilli()
-        } else {
-            dueAt
-        }
-        RecurrenceEngine.nextAt(baseAt, rule, zone, keepTime = !task.allDay)
-    } else {
-        null
-    }
-
-    val nextDeadlineFromRule = if (deadlineRule != null && deadlineAt != null) {
-        val baseAt = if (now > deadlineAt) {
-            val baseTime = if (task.deadlineAllDay) java.time.LocalTime.MIDNIGHT else Instant.ofEpochMilli(deadlineAt).atZone(zone).toLocalTime()
-            val baseDate = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-            java.time.LocalDateTime.of(baseDate, baseTime).atZone(zone).toInstant().toEpochMilli()
-        } else {
-            deadlineAt
-        }
-        RecurrenceEngine.nextAt(baseAt, deadlineRule, zone, keepTime = !task.deadlineAllDay)
-    } else {
-        null
-    }
-
-    val deadlineOffset = if (deadlineAt != null && dueAt != null) deadlineAt - dueAt else null
-    val nextDeadline = nextDeadlineFromRule
-        ?: if (nextDue != null && deadlineOffset != null) nextDue + deadlineOffset else null
-
-    if (nextDue != null || nextDeadline != null) {
-        val next = task.copy(
-            id = UUID.randomUUID().toString(),
-            dueAt = nextDue,
-            allDay = if (nextDue != null) task.allDay else false,
-            deadlineAt = nextDeadline,
-            deadlineAllDay = if (nextDeadline != null) task.deadlineAllDay else false,
-            status = TaskStatus.OPEN,
-            completedAt = null,
-            createdAt = now,
-            updatedAt = now
-        )
-        repository.upsertTask(next)
-        logTaskActivity(repository, ActivityType.CREATED, next)
-    }
+private suspend fun saveCompletion(
+    repository: TaskRepository,
+    before: TaskEntity,
+    after: TaskEntity
+): CompletionEdit? {
+    if (!repository.updateTaskIfUnchanged(before, after)) return null
+    val type = if (after.status == TaskStatus.COMPLETED) ActivityType.COMPLETED else ActivityType.UNCOMPLETED
+    logTaskActivity(repository, type, after, before)
+    return CompletionEdit(before, after)
 }
 
 suspend fun reparentAsSubtask(

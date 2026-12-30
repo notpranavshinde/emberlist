@@ -8,7 +8,6 @@ import {
 } from './syncService'
 import { COLLECTIONS, undoTarget } from './rebase'
 import { assertSupportedSyncPayload, createEmptySyncPayload } from './syncPayload'
-import { repairRecurringTasks } from './workspace'
 import { sameEntity } from './workspaceContent'
 import { getStoredItem, removeStoredItem, setStoredItem } from './webStorage'
 
@@ -27,7 +26,6 @@ type State = {
 
 export type SyncNotice =
   | { type: 'clear' }
-  | { type: 'maintenance', repairedCount: number, removedDuplicateCount: number }
   | { type: 'success' | 'error', message: string }
   | { type: 'backup' }
   | { type: 'analytics', automatic: boolean, failure?: string }
@@ -162,14 +160,9 @@ export class WorkspaceSync {
         await db.reset()
         this.clearAccount()
       }
-      let snapshot = await db.readSnapshot()
+      const snapshot = await db.readSnapshot()
       if (epoch !== this.epoch) return
-      const repaired = repairRecurringTasks(assertSupportedSyncPayload(snapshot.payload, 'Local workspace'))
-      if (repaired.repairedCount || repaired.removedDuplicateCount) {
-        snapshot = (await db.commit(repaired.payload, snapshot.payload, snapshot.metadata.binding)).snapshot
-        if (epoch !== this.epoch) return
-        this.notify({ type: 'maintenance', ...repaired })
-      }
+      assertSupportedSyncPayload(snapshot.payload, 'Local workspace')
       const lastCloudSyncAt = snapshot.metadata.binding ? Number(getStoredItem(lastSyncKey)) || null : null
       this.update({ snapshot, lastCloudSyncAt, bootState: 'ready' })
       if (this.state.isOnline) void this.queue.request()
@@ -288,7 +281,7 @@ export class WorkspaceSync {
       return await withSyncLock(signal, async () => {
         const result = await syncWorkspace(session, binding, signal)
         signal.throwIfAborted()
-        const { repairedCount, removedDuplicateCount, backedUp, ...synced } = result
+        const { backedUp, ...synced } = result
         this.adopt(synced)
         const now = Date.now()
         if (!quiet || now - (this.state.lastCloudSyncAt ?? 0) >= lastSyncRefreshMs) {
@@ -312,9 +305,7 @@ export class WorkspaceSync {
           return 'paused'
         }
         if (!quiet) this.notify({ type: 'analytics', automatic })
-        if (repairedCount || removedDuplicateCount) {
-          this.notify({ type: 'maintenance', repairedCount, removedDuplicateCount })
-        } else if (!automatic) {
+        if (!automatic) {
           this.notify({ type: 'success', message: synced.metadata.pending
             ? 'New edits are saved here and queued for sync.' : 'Your workspace is up to date.' })
         }

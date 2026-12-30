@@ -3,6 +3,8 @@ import type { SyncPayload } from '../types/sync';
 import { EmberlistDB, WorkspaceBindingChangedError, type AccountBinding, type WorkspaceDelta } from './db';
 import { createFakeIdb } from './testIdb';
 import { createTestPayload, createTestReminder, createTestTask } from './testSyncBuilders';
+import { undoTarget } from './rebase';
+import { toggleTaskCompletion } from './workspace';
 
 const { openDB } = vi.hoisted(() => ({ openDB: vi.fn() }));
 vi.mock('idb', () => ({ openDB }));
@@ -97,6 +99,77 @@ describe('local commits', () => {
 });
 
 describe('confirmed baseline', () => {
+    it('keeps bootstrap history separate from fresh completions, even across batches and retries', async () => {
+        const { db, store } = createDatabase();
+        store('metadata').set('accountBinding', binding);
+        for (const id of ['old-a', 'old-b']) {
+            store('tasks').set(id, createTestTask({ id, status: 'COMPLETED', completedAt: 42 }));
+        }
+        await db.applyRemote(binding, fullWorkspace(), { bind: binding });
+        const before = await read(db);
+        const fresh = createTestTask({ id: 'new', status: 'COMPLETED', completedAt: 100 });
+        await db.commit({ ...before, tasks: [...before.tasks, fresh] }, before, binding);
+
+        for (const [index, id] of ['old-a', 'old-b'].entries()) {
+            const { mutation } = await db.prepareMutation(binding, 500);
+            const body = JSON.parse(mutation!.body);
+            expect(body).not.toHaveProperty('timeZone');
+            expect(body.changes.tasks).toEqual([expect.objectContaining({ id })]);
+            expect((await db.prepareMutation(binding)).mutation).toEqual(mutation);
+            await db.applyRemote(binding, {
+                revision: index + 1, reset: false, payload: createTestPayload(), removed: {},
+            }, { bind: binding, acknowledged: mutation! });
+        }
+
+        const { mutation } = await db.prepareMutation(binding);
+        expect(JSON.parse(mutation!.body)).toMatchObject({
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, changes: { tasks: [fresh] },
+        });
+    });
+
+    it('keeps the completion with its replacement reminder if removals fill the batch', async () => {
+        const task = createTestTask({ dueAt: 1000, recurringRule: 'FREQ=DAILY' });
+        const { db } = await bound(createTestPayload({ tasks: [task], reminders: [createTestReminder()] }));
+        const before = await read(db);
+        const replacement = createTestReminder({ id: 'new' });
+        const next = { ...toggleTaskCompletion(before, task.id), reminders: [replacement] };
+        await db.commit(next, before, binding);
+        const bytes = new TextEncoder().encode(JSON.stringify(next.tasks[0]) + JSON.stringify(replacement)).length;
+
+        const { mutation } = await db.prepareMutation(binding, bytes);
+        expect(JSON.parse(mutation!.body)).toMatchObject({ changes: {}, removed: { reminders: ['reminder-1'] } });
+        await db.applyRemote(binding, {
+            revision: 2, reset: false, payload: createTestPayload(), removed: { reminders: ['reminder-1'] },
+        }, { bind: binding, acknowledged: mutation! });
+
+        const { mutation: completion } = await db.prepareMutation(binding, bytes);
+        expect(JSON.parse(completion!.body).changes).toEqual({ tasks: next.tasks, reminders: [replacement] });
+    });
+
+    it('undo after sync sends only the original task and lets the server reverse its effects', async () => {
+        const task = createTestTask({ dueAt: 1000, recurringRule: 'FREQ=DAILY' });
+        const { db } = await bound(createTestPayload({ tasks: [task] }));
+        const initial = await read(db);
+        const { before, after } = await db.commit(toggleTaskCompletion(initial, task.id), initial, binding);
+        const { mutation } = await db.prepareMutation(binding);
+        const generated = { ...task, id: 'next', dueAt: 86401000 };
+        const child = createTestTask({ id: 'child', parentTaskId: task.id, status: 'COMPLETED' });
+        const reminder = createTestReminder({ taskId: generated.id });
+        await db.applyRemote(binding, {
+            revision: 2, reset: false, removed: {},
+            payload: createTestPayload({ tasks: [generated, child], reminders: [reminder] }),
+        }, { bind: binding, acknowledged: mutation! });
+
+        await db.commit(undoTarget(before, after), after, binding);
+        const { mutation: undo } = await db.prepareMutation(binding);
+        expect(JSON.parse(undo!.body).changes).toEqual({
+            tasks: [expect.objectContaining({ id: task.id, status: 'OPEN', completedAt: null })],
+        });
+        expect(JSON.parse(undo!.body).removed).toEqual({});
+        expect((await read(db)).tasks).toContainEqual(generated);
+        expect((await read(db)).reminders).toEqual([reminder]);
+    });
+
     it('splits a large first upload into mutations the server accepts', async () => {
         const { db } = createDatabase();
         const tasks = ['a', 'b', 'c'].map(id => createTestTask({ id }));

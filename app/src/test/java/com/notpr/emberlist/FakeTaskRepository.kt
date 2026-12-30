@@ -83,6 +83,12 @@ class FakeTaskRepository : TaskRepository {
         tasks[task.id] = task
     }
 
+    override suspend fun updateTaskIfUnchanged(expected: TaskEntity, updated: TaskEntity): Boolean {
+        if (getTask(expected.id) != expected) return false
+        upsertTask(updated)
+        return true
+    }
+
     override suspend fun deleteTask(taskId: String) {
         tasks.entries.forEach { entry ->
             if (entry.value.id == taskId || entry.value.parentTaskId == taskId) {

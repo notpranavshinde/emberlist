@@ -80,6 +80,37 @@ class TodayViewTest {
         composeRule.onNodeWithTag("task-toggle-${item.id}").assertIsOff()
     }
 
+    @Test
+    fun recurringCompletionAndUndoOnlyEditTheSelectedTaskOffline() {
+        val app = ApplicationProvider.getApplicationContext<EmberlistApp>()
+        val repo = app.container.repository
+        val suffix = System.currentTimeMillis().toString()
+        val parent = task("repeat-$suffix", "Daily $suffix", null).copy(recurringRule = "FREQ=DAILY", order = -1)
+        val child = task("child-$suffix", "Child $suffix", parent.id)
+        runBlocking {
+            app.container.onboardingRepository.dismiss()
+            repo.upsertTask(parent)
+            repo.upsertTask(child)
+        }
+
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithText(parent.title).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("task-toggle-${parent.id}").performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithText("Undo").fetchSemanticsNodes().isNotEmpty()
+        }
+        runBlocking {
+            assertTrue(repo.getTask(parent.id)?.status == TaskStatus.COMPLETED)
+            assertTrue(repo.getTask(child.id) == child)
+        }
+        composeRule.onNodeWithText("Undo").performClick()
+        composeRule.waitUntil(10_000) {
+            runBlocking { repo.getTask(parent.id)?.status == TaskStatus.OPEN }
+        }
+        composeRule.onNodeWithTag("task-toggle-${parent.id}").assertIsOff()
+    }
+
     private fun task(id: String, title: String, parentTaskId: String?) = TaskEntity(
         id = id,
         title = title,

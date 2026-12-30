@@ -176,8 +176,6 @@ export async function syncWorkspace(session: CloudSession, expected: AccountBind
 
   const bind = binding ?? { ...session, boundAt: Date.now(), initialSyncCompleted: true }
   let current = binding
-  let repairedCount = 0
-  let removedDuplicateCount = 0
   let backedUp = false
   let conflicts = 0
   let sends = 0
@@ -189,8 +187,6 @@ export async function syncWorkspace(session: CloudSession, expected: AccountBind
     signal.throwIfAborted()
     current = bind
     pulled = true
-    repairedCount += applied.repairedCount
-    removedDuplicateCount += applied.removedDuplicateCount
     backedUp ||= applied.backedUp
   }
 
@@ -217,6 +213,6 @@ export async function syncWorkspace(session: CloudSession, expected: AccountBind
     const next = await db.prepareMutation(current)
     signal.throwIfAborted()
     if (next.mutation && sends < maxMutationsPerPass) continue
-    return { ...next.snapshot, repairedCount, removedDuplicateCount, backedUp }
+    return { ...next.snapshot, backedUp }
   }
 }

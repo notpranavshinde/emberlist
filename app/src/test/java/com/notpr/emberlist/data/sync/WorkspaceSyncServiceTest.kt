@@ -5,6 +5,8 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.notpr.emberlist.data.EmberlistDatabase
 import com.notpr.emberlist.data.backup.BackupManager
+import com.notpr.emberlist.data.model.TaskStatus
+import java.util.TimeZone
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
@@ -49,10 +51,73 @@ class WorkspaceSyncServiceTest {
         assertEquals(SyncResult.Success, sync(server))
 
         assertEquals(setOf("t1", "deleted"), server.current.tasks.map { it.id }.toSet())
+        assertNull(server.pushes.single().timeZone)
         assertEquals(listOf(project()), server.current.projects)
         assertEquals(listOf(reminder()), server.current.reminders)
         assertFalse(cache.hasLocalChanges())
         assertTrue(recoveryCopies.isEmpty())
+    }
+
+    @Test
+    fun completionAfterBootstrapIsNotFoldedIntoHistoricalSeed() = runBlocking {
+        val server = FakeServer()
+        val daily = task().copy(recurringRule = "FREQ=DAILY", dueAt = 1000L)
+        db.taskDao().upsert(daily)
+        cache.bootstrap(ACCOUNT, server.pull(null), seed = true)
+        val done = daily.copy(status = TaskStatus.COMPLETED, completedAt = 2000L, updatedAt = 2000L)
+        db.taskDao().upsert(done)
+
+        assertEquals(SyncResult.Success, sync(server))
+
+        assertEquals(2, server.pushes.size)
+        assertNull(server.pushes.first().timeZone)
+        assertEquals(daily, server.pushes.first().changes.rows.toPayload().tasks.single())
+        assertFalse(server.pushes.last().timeZone.isNullOrBlank())
+        assertEquals(done, server.pushes.last().changes.rows.toPayload().tasks.single())
+        assertFalse(cache.hasLocalChanges())
+    }
+
+    @Test
+    fun newOfflineCompletionFreezesTheZoneInTheOutboxAcrossRestarts() = runBlocking {
+        val default = TimeZone.getDefault()
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Phoenix"))
+            sync(FakeServer())
+            db.taskDao().upsert(task().copy(status = TaskStatus.COMPLETED, completedAt = 10L))
+            val pending = checkNotNull(cache.nextMutation())
+            assertEquals("America/Phoenix", pending.timeZone)
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
+            assertEquals(pending, WorkspaceCache(db, saveRecoveryCopy = {}).nextMutation())
+        } finally {
+            TimeZone.setDefault(default)
+        }
+    }
+
+    @Test
+    fun serverCompletionEffectsRefreshAlarmsWithoutUploadingThemAgain() = runBlocking {
+        val parent = task().copy(dueAt = 1L, recurringRule = "FREQ=DAILY")
+        val child = task("child").copy(parentTaskId = parent.id)
+        val server = synced(tasks = listOf(parent, child))
+        db.reminderDao().upsert(reminder("child-alarm", child.id))
+        sync(server)
+        changedReminders.clear()
+        val completed = parent.copy(status = TaskStatus.COMPLETED, completedAt = 10L, updatedAt = 10L)
+        val completedChild = child.copy(status = TaskStatus.COMPLETED, completedAt = 10L, updatedAt = 10L)
+        val successor = parent.copy(id = "next", dueAt = 86_400_001L)
+        val cloned = reminder("next-alarm", successor.id)
+        db.taskDao().upsert(completed)
+        val pending = checkNotNull(cache.nextMutation())
+        assertEquals(setOf(parent.id), pending.changes.rows[TASKS].keys)
+        server.push(pending)
+        server.edit { it.copy(tasks = listOf(completed, completedChild, successor), reminders = it.reminders + cloned) }
+
+        // Replay the pending request as if its first response was lost.
+        assertEquals(SyncResult.Success, sync(server))
+        assertEquals(setOf("child-alarm", "next-alarm"), changedReminders)
+        assertEquals(successor, db.taskDao().getTask("next"))
+        assertEquals(completedChild, db.taskDao().getTask("child"))
+        assertFalse(cache.hasLocalChanges())
+        assertEquals(3, server.pushes.size)
     }
 
     @Test

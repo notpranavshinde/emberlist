@@ -406,11 +406,6 @@ function App() {
         setIsQuickAddOpen(false);
         setQuickAddOverride(null);
         break;
-      case "maintenance": {
-        const description = describeRecurringMaintenance(notice);
-        if (description) showBanner("info", description + ".");
-        break;
-      }
       case "success":
         setIsCloudConnectDialogOpen(false);
         showBanner("success", notice.message);
@@ -454,30 +449,6 @@ function App() {
     };
     setActivityEntries((current) => appendActivityEntry(current, entry));
     return entry.id;
-  }
-
-  function describeRecurringMaintenance(result: {
-    repairedCount: number;
-    removedDuplicateCount: number;
-  }) {
-    const parts: string[] = [];
-    if (result.repairedCount > 0) {
-      parts.push(
-        `recovered ${result.repairedCount} recurring task${result.repairedCount === 1 ? "" : "s"}`,
-      );
-    }
-    if (result.removedDuplicateCount > 0) {
-      parts.push(
-        `removed ${result.removedDuplicateCount} duplicate recurring task${result.removedDuplicateCount === 1 ? "" : "s"}`,
-      );
-    }
-    if (!parts.length) {
-      return null;
-    }
-    const [first, ...rest] = parts;
-    return [first.charAt(0).toUpperCase() + first.slice(1), ...rest].join(
-      " and ",
-    );
   }
 
   function buildCreatedTaskSecondaryBannerAction(

@@ -64,12 +64,13 @@ class HttpWorkspaceApiTest {
             mapOf(REMINDERS to setOf("r2", "r1"), TASKS to emptySet())
         )
 
-        api.push(WorkspaceMutation("mutation-1", 7, changes))
+        api.push(WorkspaceMutation("mutation-1", 7, changes, "America/Phoenix"))
 
         assertEquals("POST /api/workspace HTTP/1.1", server.requestLine)
         assertTrue(server.headers.getValue("content-type").startsWith("application/json"))
         val body = Json.parseToJsonElement(server.body).jsonObject
-        assertEquals(setOf("baseRevision", "mutationId", "changes", "removed"), body.keys)
+        assertEquals(setOf("baseRevision", "mutationId", "changes", "removed", "timeZone"), body.keys)
+        assertEquals("America/Phoenix", body.getValue("timeZone").jsonPrimitive.content)
         assertEquals("7", body.getValue("baseRevision").jsonPrimitive.content)
         assertEquals("mutation-1", body.getValue("mutationId").jsonPrimitive.content)
         assertEquals(setOf("tasks"), body.getValue("changes").jsonObject.keys)
@@ -78,6 +79,13 @@ class HttpWorkspaceApiTest {
         assertEquals(JsonNull, tasks[0].jsonObject["dueAt"])
         assertEquals("""{"reminders":["r1","r2"]}""", body.getValue("removed").toString())
         assertEquals(2, tasks.jsonArray.size)
+    }
+
+    @Test
+    fun seedAndLegacyUploadsOmitTheZone() = runBlocking {
+        server.reply(200, envelope(revision = 1, reset = false))
+        api.push(WorkspaceMutation("seed", 0, WorkspaceChanges()))
+        assertFalse("timeZone" in Json.parseToJsonElement(server.body).jsonObject)
     }
 
     @Test

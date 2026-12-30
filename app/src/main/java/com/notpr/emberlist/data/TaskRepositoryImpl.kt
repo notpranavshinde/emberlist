@@ -106,6 +106,9 @@ class TaskRepositoryImpl(
         taskDao.upsert(task)
     }
 
+    override suspend fun updateTaskIfUnchanged(expected: TaskEntity, updated: TaskEntity): Boolean =
+        taskDao.updateIfUnchanged(expected, updated)
+
     override suspend fun deleteTask(taskId: String) {
         val now = System.currentTimeMillis()
         reminderDao.deleteByTaskId(taskId)

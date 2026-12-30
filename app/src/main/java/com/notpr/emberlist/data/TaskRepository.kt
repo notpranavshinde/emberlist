@@ -40,6 +40,7 @@ interface TaskRepository {
     suspend fun deleteTasksByProject(projectId: String)
     suspend fun deleteSectionsByProject(projectId: String)
     suspend fun upsertTask(task: TaskEntity)
+    suspend fun updateTaskIfUnchanged(expected: TaskEntity, updated: TaskEntity): Boolean
     suspend fun deleteTask(taskId: String)
     suspend fun getSubtasks(parentId: String): List<TaskEntity>
     suspend fun upsertReminder(reminder: ReminderEntity)

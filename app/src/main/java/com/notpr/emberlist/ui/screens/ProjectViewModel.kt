@@ -7,7 +7,6 @@ import com.notpr.emberlist.data.model.ProjectEntity
 import com.notpr.emberlist.data.model.SectionEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
-import com.notpr.emberlist.domain.completeTaskAndSubtasks
 import com.notpr.emberlist.domain.deleteTaskWithLog
 import com.notpr.emberlist.domain.logTaskActivity
 import com.notpr.emberlist.data.model.ActivityType
@@ -96,43 +95,7 @@ class ProjectViewModel(
 
     fun toggleComplete(task: TaskEntity) {
         viewModelScope.launch {
-            val before = task
-            val reminders = repository.getRemindersForTask(task.id)
-            if (task.status != TaskStatus.COMPLETED) {
-                val beforeSubtasks = repository.getSubtasks(task.id)
-                reminderScheduler.cancelRemindersForTask(task.id)
-                completeTaskAndSubtasks(repository, task)
-                undoController.post(
-                    UndoEvent(
-                        message = "Undo complete: ${task.title}",
-                        undo = {
-                            repository.upsertTask(before)
-                            beforeSubtasks.forEach { repository.upsertTask(it) }
-                            reminderScheduler.replaceTaskReminders(before, reminders)
-                            logTaskActivity(repository, ActivityType.UNCOMPLETED, before)
-                        }
-                    )
-                )
-            } else {
-                val reopened = task.copy(
-                    status = TaskStatus.OPEN,
-                    completedAt = null,
-                    updatedAt = System.currentTimeMillis()
-                )
-                repository.upsertTask(reopened)
-                reminderScheduler.replaceTaskReminders(reopened, reminders)
-                logTaskActivity(repository, ActivityType.UNCOMPLETED, reopened)
-                undoController.post(
-                    UndoEvent(
-                        message = "Undo reopen: ${task.title}",
-                        undo = {
-                            repository.upsertTask(before)
-                            reminderScheduler.cancelRemindersForTask(before.id)
-                            logTaskActivity(repository, ActivityType.COMPLETED, before)
-                        }
-                    )
-                )
-            }
+            toggleTaskCompletion(repository, reminderScheduler, undoController, task)
         }
     }
 

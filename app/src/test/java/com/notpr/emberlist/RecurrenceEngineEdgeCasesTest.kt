@@ -124,12 +124,17 @@ class RecurrenceEngineEdgeCasesTest {
     }
 
     @Test
-    fun intervalWithZeroReturnsSameDate() {
+    fun skipsInvalidAndOverflowingPreviewDates() {
         val zone = ZoneId.of("UTC")
-        val base = LocalDate.of(2026, 2, 6).atStartOfDay(zone).toInstant().toEpochMilli()
-        val next = RecurrenceEngine.nextDue(base, "FREQ=DAILY;INTERVAL=0", zone)
-        val expected = LocalDate.of(2026, 2, 6).atStartOfDay(zone).toInstant().toEpochMilli()
-        assertEquals(expected, next)
+        listOf(
+            "FREQ=DAILY;INTERVAL=0",
+            "FREQ=MONTHLY;BYMONTHDAY=32",
+            "FREQ=MONTHLY;BYMONTHDAY=0",
+            "FREQ=WEEKLY;BYDAY=XX",
+            "FREQ=YEARLY;INTERVAL=2147483647",
+            "FREQ=YEARLY;INTERVAL=9999999999999"
+        ).forEach { assertNull(it, RecurrenceEngine.nextDue(0L, it, zone)) }
+        assertNull(RecurrenceEngine.nextDue(Long.MAX_VALUE, "FREQ=DAILY", zone))
     }
 
     @Test

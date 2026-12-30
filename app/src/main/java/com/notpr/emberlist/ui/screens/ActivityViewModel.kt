@@ -8,6 +8,8 @@ import com.notpr.emberlist.data.model.ActivityType
 import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
+import com.notpr.emberlist.domain.CompletionEdit
+import com.notpr.emberlist.domain.changeCompletion
 import com.notpr.emberlist.domain.CHANGE_REMINDERS
 import com.notpr.emberlist.domain.applyExactTaskUndo
 import com.notpr.emberlist.domain.parseActivityChanges
@@ -57,13 +59,27 @@ class ActivityViewModel(
                     repository.upsertTask(json.decodeFromString<TaskEntity>(it))
                 }
                 ActivityType.UPDATED -> undoTaskUpdate(event, payload)
-                ActivityType.COMPLETED -> restoreTaskStatus(event, payload, TaskStatus.OPEN, clearCompletedAt = true)
-                ActivityType.UNCOMPLETED -> restoreTaskStatus(event, payload, TaskStatus.COMPLETED, clearCompletedAt = false)
-                ActivityType.ARCHIVED -> restoreTaskStatus(event, payload, TaskStatus.OPEN, clearCompletedAt = false)
-                ActivityType.UNARCHIVED -> restoreTaskStatus(event, payload, TaskStatus.ARCHIVED, clearCompletedAt = false)
+                ActivityType.COMPLETED, ActivityType.UNCOMPLETED -> undoCompletion(event, payload)
+                ActivityType.ARCHIVED -> restoreTaskStatus(event, payload, TaskStatus.OPEN)
+                ActivityType.UNARCHIVED -> restoreTaskStatus(event, payload, TaskStatus.ARCHIVED)
                 else -> Unit
             }
         }
+    }
+
+    private suspend fun undoCompletion(event: ActivityEventEntity, payload: JsonObject) {
+        val before = payload["beforeTaskJson"]?.jsonPrimitive?.contentOrNull
+        val after = payload["taskJson"]?.jsonPrimitive?.contentOrNull
+        val restored = if (before != null && after != null) {
+            CompletionEdit(json.decodeFromString(before), json.decodeFromString(after)).undo(repository)
+        } else {
+            // Older activity did not store a before/after pair. Never replay an old task over later edits.
+            val current = repository.getTask(event.objectId) ?: return
+            val expected = if (event.type == ActivityType.COMPLETED) TaskStatus.COMPLETED else TaskStatus.OPEN
+            if (current.status != expected) return
+            changeCompletion(repository, current)?.after
+        }
+        restored?.let { reminderScheduler.refreshTask(it) }
     }
 
     private suspend fun undoTaskUpdate(event: ActivityEventEntity, payload: JsonObject) {
@@ -82,8 +98,7 @@ class ActivityViewModel(
     private suspend fun restoreTaskStatus(
         event: ActivityEventEntity,
         payload: JsonObject,
-        fallbackStatus: TaskStatus,
-        clearCompletedAt: Boolean
+        fallbackStatus: TaskStatus
     ) {
         val before = payload["beforeTaskJson"]?.jsonPrimitive?.contentOrNull
         if (before != null) {
@@ -96,7 +111,6 @@ class ActivityViewModel(
         repository.upsertTask(
             base.copy(
                 status = fallbackStatus,
-                completedAt = if (clearCompletedAt) null else base.completedAt,
                 updatedAt = System.currentTimeMillis()
             )
         )

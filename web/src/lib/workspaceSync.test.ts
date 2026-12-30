@@ -10,7 +10,7 @@ const snapshot = {
   payload: createTestPayload({ tasks: [createTestTask()] }),
   metadata: { binding, revision: 1, pending: false },
 }
-const synced = { ...snapshot, repairedCount: 0, removedDuplicateCount: 0, backedUp: false }
+const synced = { ...snapshot, backedUp: false }
 const pending = { ...synced, metadata: { ...snapshot.metadata, pending: true } }
 const pendingCommit = {
   snapshot: { payload: snapshot.payload, metadata: pending.metadata },

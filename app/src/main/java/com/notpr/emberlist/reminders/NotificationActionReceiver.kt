@@ -8,7 +8,8 @@ import com.notpr.emberlist.data.EmberlistDatabase
 import com.notpr.emberlist.data.TaskRepositoryImpl
 import com.notpr.emberlist.data.model.ReminderEntity
 import com.notpr.emberlist.data.model.ReminderType
-import com.notpr.emberlist.domain.completeTaskAndSubtasks
+import com.notpr.emberlist.data.model.TaskStatus
+import com.notpr.emberlist.domain.changeCompletion
 
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -34,8 +35,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
             NotificationManagerCompat.from(context).cancel(reminderId.hashCode())
             when (action) {
                 ACTION_COMPLETE -> {
-                    scheduler.cancelRemindersForTask(task.id)
-                    completeTaskAndSubtasks(repository, task)
+                    if (task.status == TaskStatus.OPEN) {
+                        changeCompletion(repository, task)?.let { scheduler.refreshTask(it.after) }
+                    }
                     if (reminder?.ephemeral == true) repository.deleteReminder(reminderId)
                 }
                 ACTION_SNOOZE -> {

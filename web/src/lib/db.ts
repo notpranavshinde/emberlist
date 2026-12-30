@@ -6,7 +6,6 @@ import {
 } from './rebase';
 import { repairReferences } from './repairReferences';
 import { createEmptySyncPayload, ensureSyncPayload } from './syncPayload';
-import { repairRecurringTasks } from './workspace';
 import { sameEntity, sameWorkspace } from './workspaceContent';
 
 const DB_NAME = 'emberlist_db';
@@ -65,7 +64,12 @@ export type WorkspaceBackup = {
     payload: SyncPayload;
 };
 
-type Baseline = { revision: number; payload: SyncPayload };
+type Baseline = {
+    revision: number;
+    payload: SyncPayload;
+    // Historical completions from a bound cache must not run again when seeding an empty server.
+    seedCompletions?: Array<[string, number | null]>;
+};
 
 export class WorkspaceBindingChangedError extends Error {
     constructor() {
@@ -141,7 +145,7 @@ export class EmberlistDB {
             ]);
             requireBinding(binding, expectedBinding);
             const edited = applyLocalEdit(stored, base, normalized);
-            const after = sameWorkspace(stored, edited.payload) ? stored : edited.payload;
+            const after = sameWorkspace(stored, edited) ? stored : edited;
             if (after !== stored) await writePayload(tx, stored, after);
             return { snapshot: toSnapshot(after, binding, baseline, mutation), before: stored, after };
         });
@@ -168,7 +172,7 @@ export class EmberlistDB {
         delta: WorkspaceDelta,
         options: { bind: AccountBinding; acknowledged?: PendingMutation },
     ) {
-        const unchanged = { repairedCount: 0, removedDuplicateCount: 0, backedUp: false };
+        const unchanged = { backedUp: false };
         return this.transact('readwrite', async tx => {
             const store = tx.objectStore('metadata');
             const [binding, baseline, mutation] = await Promise.all([
@@ -191,11 +195,16 @@ export class EmberlistDB {
             let remote = delta.payload;
             let current: SyncPayload;
             let backedUp = false;
+            let seedCompletions = baseline?.seedCompletions;
 
             if (!baseline) {
                 if (!delta.reset) throw new Error('A full workspace is required for the first sync.');
                 if (binding && delta.revision === 0) {
                     current = stored; // Seed the empty server from this account's cache.
+                    if (hasContent(stored)) {
+                        seedCompletions = stored.tasks.filter(task => task.status === 'COMPLETED')
+                            .map(task => [task.id, task.completedAt]);
+                    }
                 } else {
                     backedUp = hasContent(stored) && !sameWorkspace(stored, remote);
                     current = remote;
@@ -209,21 +218,25 @@ export class EmberlistDB {
                 }
                 const edited = diffWorkspace(assumed, stored) !== null;
                 current = edited ? repairReferences(rebaseWorkspace(assumed, stored, remote)) : remote;
+                if (seedCompletions) {
+                    const confirmed = new Set(remote.tasks.map(task => task.id));
+                    seedCompletions = seedCompletions.filter(([id]) => !confirmed.has(id));
+                    if (!seedCompletions.length) seedCompletions = undefined;
+                }
                 // A server that went backwards, or won over edits made before its first revision.
                 backedUp = hasContent(stored) && (delta.revision < baseline.revision
                     || (edited && !sent && baseline.revision === 0 && overrides(stored, current)));
             }
 
             if (backedUp) await putBackup(tx, accountId, stored);
-            const repaired = repairRecurringTasks({ ...current, deviceId: stored.deviceId });
-            if (!sameWorkspace(stored, repaired.payload)) await writePayload(tx, stored, repaired.payload);
-            await store.put({ revision: delta.revision, payload: remote } satisfies Baseline, BASELINE_KEY);
+            if (!sameWorkspace(stored, current)) await writePayload(tx, stored, { ...current, deviceId: stored.deviceId });
+            await store.put({ revision: delta.revision, payload: remote, seedCompletions } satisfies Baseline, BASELINE_KEY);
             await Promise.all(LEGACY_KEYS.map(key => store.delete(key)));
             if (!binding) {
                 await store.put(options.bind, ACCOUNT_BINDING_KEY);
                 await store.put(stored.deviceId, 'deviceId');
             }
-            return { repairedCount: repaired.repairedCount, removedDuplicateCount: repaired.removedDuplicateCount, backedUp };
+            return { backedUp };
         });
     }
 
@@ -241,10 +254,11 @@ export class EmberlistDB {
             const change = !mutation && baseline ? diffWorkspace(baseline.payload, payload) : null;
             if (change && baseline) {
                 const mutationId = crypto.randomUUID();
+                const { batch, timeZone } = prepareBatch(change, baseline, maxBytes);
                 mutation = {
                     mutationId,
                     baseRevision: baseline.revision,
-                    body: JSON.stringify({ baseRevision: baseline.revision, mutationId, ...takeBatch(change, maxBytes) }),
+                    body: JSON.stringify({ baseRevision: baseline.revision, mutationId, timeZone, ...batch }),
                 };
                 await tx.objectStore('metadata').put(mutation, MUTATION_KEY);
             }
@@ -371,16 +385,38 @@ function overrides(stored: SyncPayload, current: SyncPayload) {
     });
 }
 
-// Sends parents first; whatever does not fit goes in the following mutation.
+function prepareBatch(change: WorkspaceChange, baseline: Baseline, maxBytes: number) {
+    if (baseline.seedCompletions) {
+        const seeds = new Map(baseline.seedCompletions);
+        const completions = change.changes.tasks?.filter(task => task.status === 'COMPLETED') ?? [];
+        const historical = completions.filter(task => seeds.get(task.id) === task.completedAt);
+        if (historical.length === completions.length) {
+            return { batch: takeBatch(change, maxBytes), timeZone: undefined };
+        }
+        // An offline edit arrived during bootstrap. Upload history separately from new actions.
+        if (historical.length) {
+            const history = { changes: { tasks: historical }, removed: {} };
+            return { batch: takeBatch(history, maxBytes), timeZone: undefined };
+        }
+    }
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    return { batch: takeBatch(change, maxBytes), timeZone };
+}
+
+// Send removals first so a completion cannot clone a replaced reminder from the previous revision.
 function takeBatch(change: WorkspaceChange, maxBytes: number): WorkspaceChange {
     const encoder = new TextEncoder();
     const batch: Record<'changes' | 'removed', Record<string, unknown[]>> = { changes: {}, removed: {} };
     let bytes = 0;
-    for (const kind of ['changes', 'removed'] as const) {
+    for (const kind of ['removed', 'changes'] as const) {
         for (const name of COLLECTIONS) {
             for (const entry of change[kind][name] ?? []) {
                 bytes += encoder.encode(JSON.stringify(entry)).length;
                 if (bytes > maxBytes && (Object.keys(batch.changes).length || Object.keys(batch.removed).length)) {
+                    // A valid workspace fits in one batch of upserts. Keep tasks with their new reminders.
+                    if (kind === 'changes' && Object.keys(batch.removed).length) {
+                        return { changes: {}, removed: batch.removed as WorkspaceChange['removed'] };
+                    }
                     return batch as WorkspaceChange;
                 }
                 (batch[kind][name] ??= []).push(entry);

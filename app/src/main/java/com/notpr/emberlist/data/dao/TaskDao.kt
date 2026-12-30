@@ -3,6 +3,7 @@ package com.notpr.emberlist.data.dao
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
+import androidx.room.Transaction
 import androidx.room.Query
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.ProjectTaskCount
@@ -99,6 +100,14 @@ interface TaskDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(task: TaskEntity)
+
+    @Transaction
+    suspend fun updateIfUnchanged(expected: TaskEntity, updated: TaskEntity): Boolean {
+        require(expected.id == updated.id)
+        if (getTask(expected.id) != expected) return false
+        upsert(updated)
+        return true
+    }
 
     @Query("UPDATE tasks SET deletedAt = :deletedAt, updatedAt = :updatedAt WHERE id = :id OR parentTaskId = :id")
     suspend fun softDelete(id: String, deletedAt: Long, updatedAt: Long)

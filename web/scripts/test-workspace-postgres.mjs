@@ -23,7 +23,7 @@ let schemaCreated = false;
 const tests = {
   async 'migration can be applied twice'() {
     await sql`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY)`;
-    for (const file of ['001_workspace.sql', '002_workspace_events.sql', '003_retire_legacy_grants.sql']) {
+    for (const file of ['001_workspace.sql', '002_workspace_events.sql', '003_retire_legacy_grants.sql', '004_completion_effects.sql']) {
       const migration = await fs.readFile(new URL('../db/' + file, import.meta.url), 'utf8');
       await sql.unsafe(migration);
       await sql.unsafe(migration);
@@ -135,6 +135,87 @@ const tests = {
     assert.deepEqual(rows(await readWorkspace(account, 2)), emptyRows());
   },
 
+  async 'completion, retries and reopen share a revision with their effects'() {
+    const account = newAccount();
+    const timeZone = 'America/New_York';
+    const dueAt = Date.parse('2026-03-07T14:00Z');
+    const nextDue = Date.parse('2026-03-08T13:00Z');
+    const original = task('daily', { dueAt, recurringRule: 'FREQ=DAILY' });
+    const done = { ...original, status: 'COMPLETED', completedAt: dueAt, updatedAt: dueAt };
+    const child = task('child', { parentTaskId: original.id });
+    const reminder = {
+      ...base('fixed'), taskId: original.id, type: 'TIME', timeAt: dueAt - 60000, offsetMinutes: null,
+      locationId: null, locationTriggerType: null, enabled: true, ephemeral: false,
+    };
+    await writeWorkspace(account, mutation(0, { changes: { tasks: [original, child] } }));
+    const complete = mutation(1, { timeZone, changes: { tasks: [done], reminders: [reminder] } });
+    const result = await writeWorkspace(account, complete);
+    assert.equal(result.revision, 2);
+    validateSyncPayload(result.payload);
+    assert.deepEqual(await readWorkspace(account, 1), result);
+    assert.deepEqual(await writeWorkspace(account, complete), result);
+    await assert.rejects(writeWorkspace(account, { ...complete, timeZone: 'UTC' }), { code: 'mutation_id_reused' });
+    await assert.rejects(writeWorkspace(account, { ...complete, mutationId: crypto.randomUUID() }), { code: 'revision_conflict' });
+    assert.equal(result.payload.tasks.length, 3);
+    assert.equal(result.payload.tasks.find(t => t.id === child.id).status, 'COMPLETED');
+    const successor = result.payload.tasks.find(t => t.status === 'OPEN');
+    assert.equal(successor.dueAt, nextDue);
+    const copy = result.payload.reminders.find(r => r.taskId === successor.id);
+    assert.equal(copy.timeAt, nextDue - 60000);
+    // The other device also completed the same task while offline. Its rebase
+    // can update completedAt, but must not generate another occurrence.
+    await writeWorkspace(account, mutation(2, { timeZone, changes: { tasks: [{ ...done, completedAt: dueAt + 1 }] } }));
+    assert.equal((await readWorkspace(account)).payload.tasks.length, 3);
+    const reopened = await writeWorkspace(account, mutation(3, {
+      timeZone, changes: { tasks: [{ ...original, updatedAt: dueAt + 2 }] },
+    }));
+    assert.equal(reopened.revision, 4);
+    assert.equal(reopened.payload.tasks.find(t => t.id === child.id).status, 'OPEN');
+    assert.equal(reopened.payload.tasks.find(t => t.id === successor.id).deletedAt, dueAt + 2);
+    assert.deepEqual(reopened.removed.reminders, [copy.id]);
+    assert.deepEqual((await readWorkspace(account)).payload.reminders, [reminder]);
+  },
+
+  async 'imported history stays intact while offline creation triggers recurrence and protects later edits'() {
+    const account = newAccount();
+    const completed = task('historic', {
+      dueAt: 1000, recurringRule: 'FREQ=DAILY', status: 'COMPLETED', completedAt: 1000,
+    });
+    const first = await writeWorkspace(account, mutation(0, { changes: { tasks: [completed] } }));
+    assert.deepEqual(first.payload.tasks, [completed]);
+    const local = { ...completed, id: 'new' };
+    const save = (n, ...tasks) => writeWorkspace(account, mutation(n, { timeZone: 'UTC', changes: { tasks } }));
+    const created = await save(1, local);
+    const next = created.payload.tasks.find(t => t.status === 'OPEN');
+    const edited = { ...next, title: 'Keep this change', updatedAt: 2000 };
+    await save(2, edited);
+    await save(3, { ...local, status: 'OPEN', completedAt: null, updatedAt: 3000 });
+    await save(4, { ...local, completedAt: 4000, updatedAt: 4000 });
+    const full = await readWorkspace(account);
+    assert.equal(full.payload.tasks.length, 3);
+    assert.deepEqual(full.payload.tasks.find(t => t.id === next.id), edited);
+    assert.deepEqual(full.payload.tasks.find(t => t.id === completed.id), completed);
+  },
+
+  async 'explicit child reopens win over parent completion in the same batch'() {
+    const account = newAccount();
+    const parent = task('parent');
+    const child = task('child', { parentTaskId: parent.id, recurringRule: 'FREQ=DAILY', dueAt: 1000 });
+    const save = (n, ...tasks) => writeWorkspace(account, mutation(n, { timeZone: 'UTC', changes: { tasks } }));
+    const complete = t => ({ ...t, status: 'COMPLETED', completedAt: 2000, updatedAt: 2000 });
+    await save(0, parent, child);
+    await assert.rejects(writeWorkspace(account, mutation(1, { changes: { tasks: [complete(child)] } })),
+      { code: 'invalid_request' });
+    await assert.rejects(save(1, { ...child, status: 'COMPLETED' }), { code: 'invalid_request' });
+    const done = await save(1, complete(child));
+    const next = done.payload.tasks.find(t => t.id !== child.id);
+    const delta = await save(2, complete(parent), { ...child, updatedAt: 3000 });
+    assert.equal(delta.payload.tasks.length, 3);
+    assert.equal(delta.payload.tasks.find(t => t.id === next.id).deletedAt, 3000);
+    assert.equal(delta.payload.tasks.find(t => t.id === child.id).status, 'OPEN');
+    assert.equal(delta.payload.tasks.find(t => t.id === parent.id).status, 'COMPLETED');
+  },
+
   async 'unusual text and unknown scalar fields survive'() {
     const account = newAccount();
     const row = task('id "quoted", {braces} \\ \u{1f525}', {
@@ -241,7 +322,8 @@ const tests = {
     const account = newAccount();
     await writeWorkspace(account, mutation(0, { changes: { projects: [project('p1')] } }));
     const before = await readWorkspace(account);
-    const body = mutation(1, { changes: { tasks: [task('t1')] }, removed: { projects: ['p1'] } });
+    const completed = task('t1', { dueAt: 1000, recurringRule: 'FREQ=DAILY', status: 'COMPLETED', completedAt: 1000 });
+    const body = mutation(1, { timeZone: 'UTC', changes: { tasks: [completed] }, removed: { projects: ['p1'] } });
     await sql`ALTER TABLE workspace_mutations ADD CONSTRAINT fail_now CHECK (created_at IS NULL) NOT VALID`;
     try {
       await assert.rejects(writeWorkspace(account, body), { statusCode: 503, code: 'workspace_unavailable' });
@@ -249,7 +331,9 @@ const tests = {
       await sql`ALTER TABLE workspace_mutations DROP CONSTRAINT fail_now`;
     }
     assert.deepEqual(await readWorkspace(account), before);
-    assert.equal((await writeWorkspace(account, body)).revision, 2, 'The same mutation must succeed on retry.');
+    const accepted = await writeWorkspace(account, body);
+    assert.equal(accepted.revision, 2, 'The same mutation must succeed on retry.');
+    assert.equal(accepted.payload.tasks.length, 2, 'Exactly one successor must survive the retry.');
   },
 
   async 'pruned removal history forces a reset only for old readers'() {

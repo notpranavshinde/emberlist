@@ -5,9 +5,12 @@ import com.notpr.emberlist.data.EmberlistDatabase
 import com.notpr.emberlist.data.model.SyncBaselineEntity
 import com.notpr.emberlist.data.model.SyncOutboxEntity
 import com.notpr.emberlist.data.model.SyncStateEntity
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** [clean] is true when Room holds nothing the server has not confirmed. */
 internal data class AppliedChanges(val changedReminderIds: Set<String>, val clean: Boolean)
@@ -34,18 +37,22 @@ internal class WorkspaceCache(
             val local = readLocal()
             val confirmed = envelope.applyTo(Workspace())
             if (!seed && !confirmed.normalized().changesTo(local).rows.isEmpty) saveRecoveryCopy()
-            commit(
+            val applied = commit(
                 SyncStateEntity(accountId = accountId, revision = envelope.revision, seeding = seed && !local.isEmpty),
                 ancestor = if (seed) Workspace() else local,
                 local = local,
                 confirmed = confirmed
             )
+            // Freeze history before releasing the Room transaction. A completion
+            // made after bootstrap belongs in the next, time-zoned upload.
+            if (seed && !local.isEmpty) nextMutation()
+            applied
         }
 
     /** Returns the unfinished upload, or records a new one if Room has unconfirmed edits. */
     suspend fun nextMutation(): WorkspaceMutation? = database.withTransaction {
         val state = checkNotNull(dao.state())
-        state.mutationId?.let { return@withTransaction WorkspaceMutation(it, state.revision, readOutbox()) }
+        state.mutationId?.let { return@withTransaction readOutbox(it, state.revision) }
 
         val confirmed = readConfirmed()
         val edits = confirmed.normalized().changesTo(readLocal())
@@ -55,12 +62,18 @@ internal class WorkspaceCache(
             edits.rows[name].mapValues { (id, row) -> JsonObject(confirmed[name][id].orEmpty() + row) }
         }))
         val id = UUID.randomUUID().toString()
-        dao.insertOutbox(SYNC_COLLECTIONS.flatMap { name ->
+        // A seed is history, not newly completed tasks. Freeze the zone with the
+        // upload so a retry after travel or a process restart has the same body.
+        val zone = if (state.seeding) null else ZoneId.systemDefault().id
+            .takeIf { it in ZoneId.getAvailableZoneIds() } ?: "UTC"
+        val outbox = SYNC_COLLECTIONS.flatMap { name ->
             changes.rows[name].map { (rowId, row) -> SyncOutboxEntity(name, rowId, row.toString()) } +
                 changes.removed[name].orEmpty().map { SyncOutboxEntity(name, it, null) }
-        })
+        }
+        val metadata = zone?.let { SyncOutboxEntity(METADATA, TIME_ZONE, JsonPrimitive(it).toString()) }
+        dao.insertOutbox(if (metadata == null) outbox else outbox + metadata)
         dao.saveState(state.copy(mutationId = id))
-        WorkspaceMutation(id, state.revision, changes)
+        WorkspaceMutation(id, state.revision, changes, zone)
     }
 
     /** Moves the baseline to [envelope] and keeps edits made since. [accepted] is the upload it confirms, if any. */
@@ -154,9 +167,13 @@ internal class WorkspaceCache(
         })
     }
 
-    private suspend fun readOutbox(): WorkspaceChanges {
-        val (removals, rows) = dao.outbox().partition { it.json == null }
-        return WorkspaceChanges(
+    private suspend fun readOutbox(id: String, revision: Long): WorkspaceMutation {
+        val outbox = dao.outbox()
+        // Pre-upgrade uploads also omit timeZone. Never change an unacknowledged request.
+        val zone = outbox.singleOrNull { it.collection == METADATA && it.entityId == TIME_ZONE }
+            ?.json?.let { syncDecoder.parseToJsonElement(it).jsonPrimitive.content }
+        val (removals, rows) = outbox.partition { it.json == null }
+        val changes = WorkspaceChanges(
             rows = Workspace(SYNC_COLLECTIONS.associateWith { name ->
                 rows.filter { it.collection == name }.associate { it.entityId to parse(checkNotNull(it.json)) }
             }),
@@ -164,6 +181,12 @@ internal class WorkspaceCache(
                 entries.mapTo(mutableSetOf()) { it.entityId }
             }
         )
+        return WorkspaceMutation(id, revision, changes, zone)
+    }
+
+    private companion object {
+        const val METADATA = "metadata"
+        const val TIME_ZONE = "timeZone"
     }
 
     private fun parse(json: String): JsonObject = syncDecoder.parseToJsonElement(json).jsonObject

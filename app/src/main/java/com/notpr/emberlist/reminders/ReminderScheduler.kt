@@ -26,6 +26,14 @@ class ReminderScheduler(
         reminders.filter { it.enabled }.forEach { scheduleReminder(task, it) }
     }
 
+    suspend fun refreshTask(task: TaskEntity) {
+        if (task.status == TaskStatus.OPEN) {
+            replaceTaskReminders(task, repository.getRemindersForTask(task.id))
+        } else {
+            cancelRemindersForTask(task.id)
+        }
+    }
+
     suspend fun replaceTaskReminders(task: TaskEntity, reminders: List<ReminderEntity>) {
         cancelRemindersForTask(task.id)
         scheduleForTask(task, reminders)

@@ -4,7 +4,6 @@ import {
   createTestLocation, createTestPayload, createTestProject, createTestReminder, createTestSection,
   createTestTask, TEST_NOW,
 } from './testSyncBuilders'
-import { repairRecurringTasks } from './workspace'
 
 const repair = (payload: Parameters<typeof createTestPayload>[0]) =>
   repairReferences(createTestPayload(payload), TEST_NOW)
@@ -73,11 +72,16 @@ describe('reference repair', () => {
   })
 
   it.each([
-    ['completed', { status: 'COMPLETED' as const }],
     ['archived', { status: 'ARCHIVED' as const }],
     ['deleted', { deletedAt: 5 }],
   ])('drops reminders of a %s task', (_name, task) => {
     expect(repair({ tasks: [createTestTask(task)], reminders: [createTestReminder()] }).reminders).toEqual([])
+  })
+
+  it('retains reminder definitions on completed tasks', () => {
+    const reminder = createTestReminder()
+    const payload = repair({ tasks: [createTestTask({ status: 'COMPLETED' })], reminders: [reminder] })
+    expect(payload.reminders).toEqual([reminder])
   })
 
   it('drops location reminders without a location and keeps time reminders', () => {
@@ -114,9 +118,8 @@ describe('reference repair', () => {
       ],
     })
 
-    const repaired = repairRecurringTasks(repairReferences(payload, TEST_NOW))
+    const repaired = repairReferences(payload, TEST_NOW)
 
-    expect(repaired.repairedCount).toBe(0)
-    expect(repaired.payload.tasks.filter(task => !task.deletedAt)).toHaveLength(liveCount)
+    expect(repaired.tasks.filter(task => !task.deletedAt)).toHaveLength(liveCount)
   })
 })

@@ -19,6 +19,6 @@ data class SyncStateEntity(
 @Entity(tableName = "sync_baseline", primaryKeys = ["collection", "entityId"])
 data class SyncBaselineEntity(val collection: String, val entityId: String, val json: String)
 
-/** One change in the unfinished upload. A null [json] is a hard delete. */
+/** An entity change or request metadata for an unfinished upload. A null [json] is a hard delete. */
 @Entity(tableName = "sync_outbox", primaryKeys = ["collection", "entityId"])
 data class SyncOutboxEntity(val collection: String, val entityId: String, val json: String?)

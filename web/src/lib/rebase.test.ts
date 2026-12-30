@@ -58,24 +58,26 @@ describe('rebase', () => {
     const stored = { ...before, projects: [{ ...project, deletedAt: 5, updatedAt: 5 }] }
     const next = { ...before, tasks: [createTestTask({ projectId: project.id })] }
 
-    expect(applyLocalEdit(stored, before, next).payload.tasks[0].projectId).toBeNull()
+    expect(applyLocalEdit(stored, before, next).tasks[0].projectId).toBeNull()
   })
 })
 
 describe('undo', () => {
-  it('reverses a recurring completion, including its successor and reminders', () => {
+  it('undoes an offline completion without generating or deleting reminders', () => {
     const recurring = createTestTask({ dueAt: TEST_NOW, recurringRule: 'FREQ=DAILY' })
     const before = createTestPayload({
       tasks: [recurring], reminders: [createTestReminder({ taskId: recurring.id })],
     })
-    const after = applyLocalEdit(before, before, toggleTaskCompletion(before, recurring.id)).payload
+    const after = applyLocalEdit(before, before, toggleTaskCompletion(before, recurring.id))
 
-    const undone = applyLocalEdit(after, after, undoTarget(before, after)).payload
+    const undone = applyLocalEdit(after, after, undoTarget(before, after))
 
     expect(undone.tasks.filter(row => !row.deletedAt)).toEqual([
       expect.objectContaining({ id: recurring.id, status: 'OPEN', completedAt: null }),
     ])
-    expect(undone.tasks).toHaveLength(2)
+    expect(after.tasks).toHaveLength(1)
+    expect(after.reminders).toEqual(before.reminders)
+    expect(undone.tasks).toHaveLength(1)
     expect(undone.reminders.filter(row => !row.deletedAt).map(row => row.id)).toEqual(['reminder-1'])
   })
 
@@ -83,13 +85,13 @@ describe('undo', () => {
     const after = { ...base, tasks: [{ ...task, title: 'Renamed', updatedAt: 2 }] }
     const stored = { ...base, tasks: [{ ...after.tasks[0], priority: 'P1' as const, updatedAt: 3 }] }
 
-    expect(applyLocalEdit(stored, after, undoTarget(base, after, 10)).payload.tasks[0])
+    expect(applyLocalEdit(stored, after, undoTarget(base, after, 10)).tasks[0])
       .toMatchObject({ title: 'Task', priority: 'P1', updatedAt: 10 })
   })
 
   it('marks a created task deleted so other devices learn of the undo', () => {
     const empty = createTestPayload()
 
-    expect(applyLocalEdit(base, base, undoTarget(empty, base, 10)).payload.tasks[0].deletedAt).toBe(10)
+    expect(applyLocalEdit(base, base, undoTarget(empty, base, 10)).tasks[0].deletedAt).toBe(10)
   })
 })

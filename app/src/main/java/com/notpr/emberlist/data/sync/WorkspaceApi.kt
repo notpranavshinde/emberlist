@@ -28,7 +28,12 @@ internal data class WorkspaceEnvelope(val revision: Long, val reset: Boolean, va
 }
 
 /** An upload that stays the same until the server accepts or rejects it, so a retry is safe. */
-internal data class WorkspaceMutation(val id: String, val baseRevision: Long, val changes: WorkspaceChanges)
+internal data class WorkspaceMutation(
+    val id: String,
+    val baseRevision: Long,
+    val changes: WorkspaceChanges,
+    val timeZone: String? = null
+)
 
 /** A failure with a message for the user. */
 internal open class WorkspaceException(message: String) : IOException(message)
@@ -152,12 +157,13 @@ internal class HttpWorkspaceApi(
     }
 
     private fun encode(mutation: WorkspaceMutation): String = JsonObject(
-        mapOf(
-            "baseRevision" to JsonPrimitive(mutation.baseRevision),
-            "mutationId" to JsonPrimitive(mutation.id),
-            "changes" to collections { mutation.changes.rows[it].toSortedMap().values.toList() },
-            "removed" to collections { mutation.changes.removed[it].orEmpty().sorted().map(::JsonPrimitive) }
-        )
+        buildMap {
+            put("baseRevision", JsonPrimitive(mutation.baseRevision))
+            put("mutationId", JsonPrimitive(mutation.id))
+            mutation.timeZone?.let { put("timeZone", JsonPrimitive(it)) }
+            put("changes", collections { mutation.changes.rows[it].toSortedMap().values.toList() })
+            put("removed", collections { mutation.changes.removed[it].orEmpty().sorted().map(::JsonPrimitive) })
+        }
     ).toString()
 
     private fun collections(entries: (String) -> List<JsonElement>) =

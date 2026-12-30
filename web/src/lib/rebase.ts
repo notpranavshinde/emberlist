@@ -1,6 +1,5 @@
 import type { SyncPayload } from '../types/sync'
 import { repairReferences } from './repairReferences'
-import { repairRecurringTasks } from './workspace'
 import { sameEntity, sameWorkspace } from './workspaceContent'
 
 export const COLLECTIONS = ['projects', 'locations', 'sections', 'tasks', 'reminders'] as const
@@ -101,7 +100,7 @@ export function rebaseWorkspace(base: SyncPayload, local: SyncPayload, remote: S
 export function applyLocalEdit(stored: SyncPayload, base: SyncPayload, next: SyncPayload) {
   let edited = rebaseWorkspace(base, next, stored)
   if (!sameWorkspace(edited, stored)) edited = repairReferences(edited)
-  return repairRecurringTasks({ ...edited, deviceId: stored.deviceId })
+  return edited
 }
 
 /** The edit that reverses before to after. Created records become deletion markers. */

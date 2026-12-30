@@ -7,6 +7,7 @@ import {
 } from './syncService'
 import { createFakeIdb } from './testIdb'
 import { createTestPayload, createTestReminder, createTestTask } from './testSyncBuilders'
+import { toggleTaskCompletion } from './workspace'
 
 const idb = vi.hoisted(() => ({ current: undefined as unknown }))
 vi.mock('idb', () => ({ openDB: async () => idb.current }))
@@ -83,6 +84,7 @@ describe('first-use backup transfer', () => {
     await seedFromBackup({ sync: backup, activity: ['private'] }, session.accountId)
     expect(posts(server)).toHaveLength(1)
     expect(posts(server)[0].baseRevision).toBe(0)
+    expect(posts(server)[0]).not.toHaveProperty('timeZone')
     expect(JSON.stringify(posts(server))).not.toContain('private')
     expect((await sync(bound)).payload.tasks[0].id).toBe(backup.tasks[0].id)
     await expect(seedFromBackup(backup, session.accountId)).rejects.toThrow('empty workspace')
@@ -180,8 +182,27 @@ describe('first sync', () => {
     expect(server.requests.map(request => [request.method, request.url]))
       .toEqual([['GET', '/api/workspace'], ['POST', '/api/workspace']])
     expect(posts(server)[0]).toMatchObject({ baseRevision: 0, changes: { tasks: [{ id: 'task-1' }] }, removed: {} })
+    expect(posts(server)[0]).not.toHaveProperty('timeZone')
     expect(result.metadata).toEqual({ binding, revision: 1, pending: false })
     expect(result.backedUp).toBe(false)
+  })
+
+  it('keeps completed history and same-title occurrences intact across bootstrap and reload', async () => {
+    const daily = createTestTask({ dueAt: 1000, recurringRule: 'FREQ=DAILY' })
+    const history = createTestPayload({ tasks: [
+      { ...daily, id: 'done', status: 'COMPLETED', completedAt: 1100 },
+      { ...daily, id: 'first' }, { ...daily, id: 'second' },
+    ] })
+    legacyCache(history)
+    const server = createServer()
+
+    await sync(binding)
+    const result = await sync(binding)
+
+    expect(posts(server)).toHaveLength(1)
+    expect(posts(server)[0]).not.toHaveProperty('timeZone')
+    expect(result.payload.tasks).toEqual(history.tasks)
+    expect(result.metadata.pending).toBe(false)
   })
 
   it('prefers a non-empty server over a cache with no baseline and keeps a backup', async () => {
@@ -208,6 +229,49 @@ describe('first sync', () => {
 })
 
 describe('incremental sync', () => {
+  it('includes the zone even when the first edit creates and completes a task offline', async () => {
+    const { server, bound } = await synced(createTestPayload(), 0)
+    const task = createTestTask({ dueAt: 1000, recurringRule: 'FREQ=DAILY' })
+    await edit(bound, payload => toggleTaskCompletion({ ...payload, tasks: [task] }, task.id))
+
+    await sync(bound)
+
+    expect(posts(server)).toHaveLength(1)
+    expect(posts(server)[0]).toMatchObject({
+      baseRevision: 0, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      changes: { tasks: [{ id: task.id, status: 'COMPLETED' }] },
+    })
+  })
+
+  it('adopts server-generated tasks and reminders after a lost completion response without echoing them', async () => {
+    const task = createTestTask({ dueAt: 1000, recurringRule: 'FREQ=DAILY' })
+    const child = createTestTask({ id: 'child', parentTaskId: task.id })
+    const reminder = createTestReminder({ taskId: task.id })
+    const { server, bound } = await synced(createTestPayload({ tasks: [task, child], reminders: [reminder] }))
+    await edit(bound, payload => toggleTaskCompletion(payload, task.id))
+    server.intercept = method => method === 'POST' ? 'lose-response' : undefined
+    await expect(sync(bound)).rejects.toMatchObject({ code: 'network' })
+
+    const [first] = posts(server)
+    expect(first.changes).toEqual({ tasks: [expect.objectContaining({ id: task.id, status: 'COMPLETED' })] })
+    expect(first.removed).toEqual({})
+    expect(first.timeZone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone)
+    const next = { ...task, id: 'generated', dueAt: 86401000 }
+    const cloned = { ...reminder, id: 'cloned', taskId: next.id }
+    server.write({ changes: {
+      tasks: [{ ...child, status: 'COMPLETED', completedAt: first.changes.tasks[0].completedAt }, next],
+      reminders: [cloned],
+    } })
+    server.intercept = undefined
+    const result = await sync(bound)
+
+    expect(posts(server)).toEqual([first, first])
+    expect(result.payload.tasks).toContainEqual(next)
+    expect(result.payload.tasks.find(row => row.id === child.id)?.status).toBe('COMPLETED')
+    expect(result.payload.reminders).toEqual(expect.arrayContaining([reminder, cloned]))
+    expect(result.metadata.pending).toBe(false)
+  })
+
   it('asks only for changes and applies upserts and removals', async () => {
     const task = createTestTask()
     const { server, bound } = await synced(createTestPayload({

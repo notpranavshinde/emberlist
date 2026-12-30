@@ -48,13 +48,13 @@ function repairTasks(tasks: Task[], projects: Project[], sections: Section[], lo
   })
 }
 
-// Reminders for missing or finished tasks are dropped, as are location reminders without a location.
+// Completed tasks retain reminder definitions for recurrence and reopening.
 function repairReminders(reminders: Reminder[], tasks: Task[], locations: Location[], now: number): Reminder[] {
-  const openTaskIds = new Set(tasks.filter(task => !task.deletedAt && task.status === 'OPEN').map(task => task.id))
+  const activeTaskIds = new Set(tasks.filter(task => !task.deletedAt && task.status !== 'ARCHIVED').map(task => task.id))
   const locationIds = new Set(locations.map(location => location.id))
 
   return reminders.flatMap(reminder => {
-    if (!openTaskIds.has(reminder.taskId)) return []
+    if (!activeTaskIds.has(reminder.taskId)) return []
     if (!reminder.locationId || locationIds.has(reminder.locationId)) return [reminder]
     if (reminder.type === 'LOCATION') return []
     return [{ ...reminder, locationId: null, locationTriggerType: null, updatedAt: Math.max(reminder.updatedAt, now) }]
