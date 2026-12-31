@@ -113,7 +113,7 @@ export function ReminderListEditor({
                     <input
                       type="number"
                       min={1}
-                      step={5}
+                      step={1}
                       value={reminder.offsetMinutes}
                       onChange={(event) => {
                         onChange(

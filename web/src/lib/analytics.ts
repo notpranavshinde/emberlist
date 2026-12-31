@@ -106,12 +106,14 @@ export async function flushOnboardingAnalytics(): Promise<void> {
 }
 
 async function flushAnalyticsQueue(): Promise<void> {
-  const remaining = [...readAnalyticsQueue(Date.now())];
-  while (remaining.length && isAnalyticsEnabled()) {
+  // Events can be added or cleared while a request is in flight, so storage is read again each time.
+  while (isAnalyticsEnabled()) {
+    const next = readAnalyticsQueue()[0];
+    if (!next) break;
     try {
-      const response = await fetch("/api/analytics/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(remaining[0].payload), keepalive: true });
+      const response = await fetch("/api/analytics/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next.payload), keepalive: true });
       if (!response.ok) break;
-      remaining.shift(); writeAnalyticsQueue(remaining);
+      writeAnalyticsQueue(readAnalyticsQueue().filter(({ payload }) => payload.eventId !== next.payload.eventId));
     } catch { break; }
   }
 }

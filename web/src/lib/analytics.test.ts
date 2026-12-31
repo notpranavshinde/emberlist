@@ -96,6 +96,45 @@ describe("onboarding analytics", () => {
     expect(JSON.stringify(sent)).not.toContain("task");
   });
 
+  it("keeps events recorded while another is being sent", async () => {
+    const finish: Array<() => void> = [];
+    const fetchMock = vi.fn(
+      () => new Promise((resolve) => finish.push(() => resolve({ ok: true }))),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    trackProductEvent("app_opened");
+    trackProductEvent("search_used");
+    const flushed = flushOnboardingAnalytics();
+
+    finish[0]();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(readAnalyticsQueue().map((item) => item.payload.event)).toEqual(["search_used"]);
+    finish[1]();
+    await flushed;
+
+    expect(readAnalyticsQueue()).toEqual([]);
+  });
+
+  it("does not bring back events cleared while one is being sent", async () => {
+    let finish = () => {};
+    const fetchMock = vi.fn(
+      () => new Promise((resolve) => { finish = () => resolve({ ok: true }); }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("navigator", { onLine: false });
+    trackProductEvent("app_opened");
+    trackProductEvent("search_used");
+    vi.stubGlobal("navigator", { onLine: true });
+    const flushed = flushOnboardingAnalytics();
+
+    resetAnalyticsId();
+    finish();
+    await flushed;
+
+    expect(readAnalyticsQueue()).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("queues only mapped aggregate properties", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
     trackProductEvent("task_create_result", { result: "success", recurring: true, countBucket: "1" }, 5_000);
