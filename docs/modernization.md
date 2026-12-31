@@ -18,7 +18,7 @@ Android counts top-level tasks in Today. Web counts the dated tasks shown in its
 
 ## Next passes
 
-1. **Web application boundaries.** Extract the quick-add editor and its draft state from App.tsx. Exercise edits, bulk paste, reminder preservation, shortcut focus and cancel before moving on to route modules. Measure the initial workspace bundle and time to first usable list before and after.
+1. **Web application boundaries (done).** App.tsx went from 9,578 lines to a startup gate. Quick Add, each page and the shared state are now modules under `web/src/features`. See [the source layout](../web/README.md#browser-source-layout). The workspace bundle went from 243.6 to 233.0 kB (64.4 to 64.2 kB gzipped). Median time to the first Today row on reload went from about 710 to 615 ms, with 1,000 synthetic tasks in headless Chrome on one machine.
 2. **Android list consistency.** Apply the Today projection pattern to remaining screens where profiling shows repeated work. Compare frame timing for scrolling, expanding and reordering on the same emulator and synthetic workspace. Exercise TalkBack, large text and landscape layout.
 3. **Cross-client behavior.** Agree on the treatment of independently dated children and compare both clients against the same synthetic fixtures. Cover DST, recurring successors, deadlines, reminder cloning, deletion repair and backup boundaries before considering changes to persistent formats.
 

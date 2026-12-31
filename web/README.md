@@ -2,6 +2,19 @@
 
 Use Node.js 24, npm and PostgreSQL. Run these commands in `web/`. The browser bundle is built by Vite. Run the Vercel functions with the same origin as the browser to use authentication and the workspace API. `npm run dev` alone only runs Vite.
 
+## Browser source layout
+
+| Folder | Holds |
+| --- | --- |
+| `src/App.tsx`, `src/app/` | Startup gates, routes, the page frame and `useWorkspaceApp`, which connects the features to one synced workspace. |
+| `src/features/` | One folder per feature, with its components, state and tests. Its `index.ts` lists what other folders may import. |
+| `src/shared/` | Generic UI and hooks, plus the workspace data and current day contexts. |
+| `src/lib/` | Workspace, sync, parsing and storage logic without React. |
+
+Imports go down this list, never up. ESLint enforces that and rejects imports that skip a feature's index.
+
+Views read data with `useWorkspacePayload` and make changes with `useTaskActions` or `useProjectActions`. Those actions save through `commit` in `src/features/activity`, which adds undo and the task timeline. Add a new edit there, not in a component.
+
 ## Configure the server
 
 Start with [.env.example](.env.example). Keep these variables server-side. Never use a `VITE_` prefix.
