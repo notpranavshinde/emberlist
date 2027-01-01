@@ -41,7 +41,7 @@ class EmberlistViewModelFactory(private val container: AppContainer) : ViewModel
                     container.undoController
                 )
             modelClass.isAssignableFrom(SearchViewModel::class.java) ->
-                SearchViewModel(container.repository, container.undoController)
+                SearchViewModel(container.repository, container.undoController, container.reminderScheduler)
             modelClass.isAssignableFrom(QuickAddViewModel::class.java) ->
                 QuickAddViewModel(container.repository, container.reminderScheduler)
             modelClass.isAssignableFrom(SettingsViewModel::class.java) ->

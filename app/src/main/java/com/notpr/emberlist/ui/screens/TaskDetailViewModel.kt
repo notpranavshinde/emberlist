@@ -12,7 +12,7 @@ import com.notpr.emberlist.data.model.ReminderType
 import com.notpr.emberlist.data.model.SectionEntity
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.TaskStatus
-import com.notpr.emberlist.domain.deleteTaskWithLog
+import com.notpr.emberlist.domain.TaskOperations
 import com.notpr.emberlist.domain.logActivity
 import com.notpr.emberlist.domain.logTaskActivity
 import com.notpr.emberlist.domain.promoteSubtaskToTask
@@ -35,6 +35,7 @@ class TaskDetailViewModel(
     private val reminderScheduler: ReminderScheduler,
     private val undoController: UndoController
 ) : ViewModel() {
+    private val operations = TaskOperations(repository, reminderScheduler)
     private var pendingLogJob: Job? = null
     private var editSessionTaskId: String? = null
     private var editSessionBaseTask: TaskEntity? = null
@@ -147,18 +148,14 @@ class TaskDetailViewModel(
         }
     }
 
-    fun toggleComplete(task: TaskEntity) {
-        viewModelScope.launch {
-            flushPendingActivityInternal()
-            toggleTaskCompletion(repository, reminderScheduler, undoController, task)
-        }
+    fun toggleComplete(task: TaskEntity) = launchUndoable(undoController) {
+        flushPendingActivityInternal()
+        operations.toggleCompletion(task)
     }
 
-    fun completeForever(task: TaskEntity) {
-        viewModelScope.launch {
-            flushPendingActivityInternal()
-            toggleTaskCompletion(repository, reminderScheduler, undoController, task, endRecurrence = true)
-        }
+    fun completeForever(task: TaskEntity) = launchUndoable(undoController) {
+        flushPendingActivityInternal()
+        operations.toggleCompletion(task, endRecurrence = true)
     }
 
     fun toggleArchive(task: TaskEntity) {
@@ -268,25 +265,9 @@ class TaskDetailViewModel(
         viewModelScope.launch { flushPendingActivityInternal() }
     }
 
-    fun deleteTask(taskId: String) {
-        viewModelScope.launch {
-            flushPendingActivityInternal()
-            val task = repository.observeTask(taskId).first()
-            if (task != null) {
-                deleteTaskWithLog(repository, task)
-                undoController.post(
-                    UndoEvent(
-                        message = "Undo delete: ${task.title}",
-                        undo = {
-                            repository.upsertTask(task)
-                            logTaskActivity(repository, ActivityType.UPDATED, task)
-                        }
-                    )
-                )
-            } else {
-                repository.deleteTask(taskId)
-            }
-        }
+    fun deleteTask(taskId: String) = launchUndoable(undoController) {
+        flushPendingActivityInternal()
+        operations.delete(listOf(taskId))
     }
 
     private suspend fun syncReminders(

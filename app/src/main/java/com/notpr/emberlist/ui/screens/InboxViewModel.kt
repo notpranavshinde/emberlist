@@ -4,13 +4,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.notpr.emberlist.data.TaskRepository
 import com.notpr.emberlist.data.model.TaskEntity
-import com.notpr.emberlist.domain.deleteTaskWithLog
-import com.notpr.emberlist.domain.logTaskActivity
-import com.notpr.emberlist.domain.reparentAsSubtask
+import com.notpr.emberlist.domain.TaskOperations
 import com.notpr.emberlist.reminders.ReminderScheduler
-import com.notpr.emberlist.ui.UndoEvent
 import com.notpr.emberlist.ui.UndoController
-import com.notpr.emberlist.data.model.ActivityType
 import com.notpr.emberlist.ui.components.TaskListItem
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.SharingStarted
@@ -22,17 +18,15 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
-import java.time.ZoneId
 
 class InboxViewModel(
     private val repository: TaskRepository,
     private val undoController: UndoController,
-    private val reminderScheduler: ReminderScheduler
+    reminderScheduler: ReminderScheduler
 ) : ViewModel() {
+    private val operations = TaskOperations(repository, reminderScheduler)
+
     val tasks: StateFlow<List<TaskListItem>> = combine(
         repository.observeInbox(),
         repository.observeProjects(),
@@ -73,64 +67,14 @@ class InboxViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    fun toggleComplete(task: TaskEntity) {
-        viewModelScope.launch {
-            toggleTaskCompletion(repository, reminderScheduler, undoController, task)
-        }
-    }
+    fun toggleComplete(task: TaskEntity) = launchUndoable(undoController) { operations.toggleCompletion(task) }
 
-    fun rescheduleToDate(task: TaskEntity, date: LocalDate) {
-        viewModelScope.launch {
-            val before = task
-            val zone = ZoneId.systemDefault()
-            val time = if (task.dueAt != null && !task.allDay) {
-                Instant.ofEpochMilli(task.dueAt).atZone(zone).toLocalTime()
-            } else {
-                LocalTime.MIDNIGHT
-            }
-            val newDue = LocalDateTime.of(date, time).atZone(zone).toInstant().toEpochMilli()
-            val allDay = if (task.dueAt == null) true else task.allDay
-            val updated = task.copy(dueAt = newDue, allDay = allDay, updatedAt = System.currentTimeMillis())
-            repository.upsertTask(updated)
-            logTaskActivity(repository, ActivityType.UPDATED, updated, before)
-            undoController.post(
-                UndoEvent(
-                    message = "Undo reschedule: ${task.title}",
-                    undo = {
-                        repository.upsertTask(before)
-                        logTaskActivity(repository, ActivityType.UPDATED, before)
-                    }
-                )
-            )
-        }
-    }
+    fun rescheduleToDate(task: TaskEntity, date: LocalDate) =
+        launchUndoable(undoController) { operations.rescheduleToDate(listOf(task.id), date) }
 
-    fun deleteTask(task: TaskEntity) {
-        viewModelScope.launch {
-            val before = task
-            deleteTaskWithLog(repository, task)
-            undoController.post(
-                UndoEvent(
-                    message = "Undo delete: ${task.title}",
-                    undo = {
-                        repository.upsertTask(before)
-                        logTaskActivity(repository, ActivityType.UPDATED, before)
-                    }
-                )
-            )
-        }
-    }
+    fun deleteTask(task: TaskEntity) = launchUndoable(undoController) { operations.delete(listOf(task.id)) }
 
     fun makeSubtask(dragged: TaskEntity, parent: TaskEntity) {
-        viewModelScope.launch {
-            val updated = reparentAsSubtask(repository, dragged, parent) ?: return@launch
-            logTaskActivity(
-                repository = repository,
-                type = ActivityType.UPDATED,
-                task = updated,
-                beforeTask = dragged,
-                details = mapOf("parentTitleAfter" to parent.title)
-            )
-        }
+        viewModelScope.launch { operations.makeSubtask(dragged, parent) }
     }
 }

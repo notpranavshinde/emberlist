@@ -6,20 +6,13 @@ import com.notpr.emberlist.data.TaskRepository
 import com.notpr.emberlist.data.model.TaskEntity
 import com.notpr.emberlist.data.model.Priority
 import com.notpr.emberlist.ui.startOfTomorrowMillis
-import com.notpr.emberlist.domain.deleteTaskWithLog
-import com.notpr.emberlist.domain.logTaskActivity
 import com.notpr.emberlist.domain.RecurrenceEngine
-import com.notpr.emberlist.domain.reparentAsSubtask
-import com.notpr.emberlist.data.model.ActivityType
+import com.notpr.emberlist.domain.TaskOperations
 import com.notpr.emberlist.reminders.ReminderScheduler
 import com.notpr.emberlist.ui.components.TaskListItem
 import com.notpr.emberlist.ui.UndoController
-import com.notpr.emberlist.ui.UndoEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.ZoneId
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -29,7 +22,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 data class UpcomingItem(
@@ -41,8 +33,10 @@ data class UpcomingItem(
 class UpcomingViewModel(
     private val repository: TaskRepository,
     private val undoController: UndoController,
-    private val reminderScheduler: ReminderScheduler
+    reminderScheduler: ReminderScheduler
 ) : ViewModel() {
+    private val operations = TaskOperations(repository, reminderScheduler)
+
     private val startOfTomorrow = startOfTomorrowMillis()
 
     val tasks: StateFlow<List<UpcomingItem>> = combine(
@@ -105,168 +99,29 @@ class UpcomingViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    fun toggleComplete(task: TaskEntity) {
-        viewModelScope.launch {
-            toggleTaskCompletion(repository, reminderScheduler, undoController, task)
-        }
-    }
+    fun toggleComplete(task: TaskEntity) = launchUndoable(undoController) { operations.toggleCompletion(task) }
 
-    fun reschedule(task: TaskEntity, deltaDays: Long) {
-        val dueAt = task.dueAt ?: return
-        val zone = ZoneId.systemDefault()
-        val date = Instant.ofEpochMilli(dueAt).atZone(zone).toLocalDate().plusDays(deltaDays)
-        val newDue = date.atStartOfDay(zone).toInstant().toEpochMilli()
-        viewModelScope.launch {
-            val before = task
-            val updated = task.copy(dueAt = newDue, updatedAt = System.currentTimeMillis())
-            repository.upsertTask(updated)
-            logTaskActivity(repository, ActivityType.UPDATED, updated, before)
-            undoController.post(
-                UndoEvent(
-                    message = "Undo reschedule: ${task.title}",
-                    undo = {
-                        repository.upsertTask(before)
-                        logTaskActivity(repository, ActivityType.UPDATED, before)
-                    }
-                )
-            )
-        }
-    }
+    fun rescheduleToDate(task: TaskEntity, date: LocalDate) =
+        launchUndoable(undoController) { operations.rescheduleToDate(listOf(task.id), date) }
 
-    fun rescheduleToDate(task: TaskEntity, date: LocalDate) {
-        viewModelScope.launch {
-            val before = task
-            val zone = ZoneId.systemDefault()
-            val time = if (task.dueAt != null && !task.allDay) {
-                Instant.ofEpochMilli(task.dueAt).atZone(zone).toLocalTime()
-            } else {
-                LocalTime.MIDNIGHT
-            }
-            val newDue = LocalDateTime.of(date, time).atZone(zone).toInstant().toEpochMilli()
-            val allDay = if (task.dueAt == null) true else task.allDay
-            val updated = task.copy(dueAt = newDue, allDay = allDay, updatedAt = System.currentTimeMillis())
-            repository.upsertTask(updated)
-            logTaskActivity(repository, ActivityType.UPDATED, updated, before)
-            undoController.post(
-                UndoEvent(
-                    message = "Undo reschedule: ${task.title}",
-                    undo = {
-                        repository.upsertTask(before)
-                        logTaskActivity(repository, ActivityType.UPDATED, before)
-                    }
-                )
-            )
-        }
-    }
+    fun rescheduleTasksToDate(taskIds: List<String>, date: LocalDate) =
+        launchUndoable(undoController) { operations.rescheduleToDate(taskIds, date) }
 
-    fun rescheduleTasksToDate(taskIds: List<String>, date: LocalDate) {
-        if (taskIds.isEmpty()) return
-        viewModelScope.launch {
-            val zone = ZoneId.systemDefault()
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
-                val time = if (!task.allDay && task.dueAt != null) {
-                    Instant.ofEpochMilli(task.dueAt).atZone(zone).toLocalTime()
-                } else {
-                    LocalTime.MIDNIGHT
-                }
-                val newDue = LocalDateTime.of(date, time).atZone(zone).toInstant().toEpochMilli()
-                val updated = task.copy(dueAt = newDue, updatedAt = System.currentTimeMillis())
-                repository.upsertTask(updated)
-                logTaskActivity(repository, ActivityType.UPDATED, updated, task)
-            }
-            undoController.post(
-                UndoEvent(
-                    message = "Undo reschedule ${before.size} tasks",
-                    undo = { before.forEach { repository.upsertTask(it) } }
-                )
-            )
-        }
-    }
+    fun deleteTask(task: TaskEntity) = launchUndoable(undoController) { operations.delete(listOf(task.id)) }
 
-    fun deleteTask(task: TaskEntity) {
-        viewModelScope.launch {
-            val before = task
-            deleteTaskWithLog(repository, task)
-            undoController.post(
-                UndoEvent(
-                    message = "Undo delete: ${task.title}",
-                    undo = {
-                        repository.upsertTask(before)
-                        logTaskActivity(repository, ActivityType.UPDATED, before)
-                    }
-                )
-            )
-        }
-    }
+    fun deleteTasks(taskIds: List<String>) = launchUndoable(undoController) { operations.delete(taskIds) }
 
-    fun deleteTasks(taskIds: List<String>) {
-        if (taskIds.isEmpty()) return
-        viewModelScope.launch {
-            val tasks = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = tasks.firstOrNull { it.id == id } ?: return@forEach
-                deleteTaskWithLog(repository, task)
-            }
-            undoController.post(
-                UndoEvent(
-                    message = "Undo delete ${tasks.size} tasks",
-                    undo = { tasks.forEach { repository.upsertTask(it) } }
-                )
-            )
-        }
-    }
+    fun moveTasksToProject(taskIds: List<String>, projectId: String?) =
+        launchUndoable(undoController) { operations.moveToProject(taskIds, projectId) }
 
-    fun moveTasksToProject(taskIds: List<String>, projectId: String?) {
-        if (taskIds.isEmpty()) return
-        viewModelScope.launch {
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
-                val updated = task.copy(projectId = projectId, sectionId = null, updatedAt = System.currentTimeMillis())
-                repository.upsertTask(updated)
-                logTaskActivity(repository, ActivityType.UPDATED, updated, task)
-            }
-            undoController.post(
-                UndoEvent(
-                    message = "Undo move ${before.size} tasks",
-                    undo = { before.forEach { repository.upsertTask(it) } }
-                )
-            )
-        }
-    }
+    fun setPriorityForTasks(taskIds: List<String>, priority: Priority) =
+        launchUndoable(undoController) { operations.setPriority(taskIds, priority) }
 
-    fun setPriorityForTasks(taskIds: List<String>, priority: Priority) {
-        if (taskIds.isEmpty()) return
-        viewModelScope.launch {
-            val before = taskIds.mapNotNull { repository.observeTask(it).first() }
-            taskIds.forEach { id ->
-                val task = before.firstOrNull { it.id == id } ?: return@forEach
-                val updated = task.copy(priority = priority, updatedAt = System.currentTimeMillis())
-                repository.upsertTask(updated)
-                logTaskActivity(repository, ActivityType.UPDATED, updated, task)
-            }
-            undoController.post(
-                UndoEvent(
-                    message = "Undo priority change",
-                    undo = { before.forEach { repository.upsertTask(it) } }
-                )
-            )
-        }
-    }
+    fun reschedule(task: TaskEntity, deltaDays: Long) =
+        launchUndoable(undoController) { operations.shiftDueDate(task, deltaDays) }
 
     fun makeSubtask(dragged: TaskEntity, parent: TaskEntity) {
-        viewModelScope.launch {
-            val updated = reparentAsSubtask(repository, dragged, parent) ?: return@launch
-            logTaskActivity(
-                repository = repository,
-                type = ActivityType.UPDATED,
-                task = updated,
-                beforeTask = dragged,
-                details = mapOf("parentTitleAfter" to parent.title)
-            )
-        }
+        viewModelScope.launch { operations.makeSubtask(dragged, parent) }
     }
 
     private fun nextUpcomingDue(task: TaskEntity, startOfTomorrow: Long): Long? {
